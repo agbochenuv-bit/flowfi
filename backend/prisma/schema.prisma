@@ -164,147 +164,59 @@ model IndexerContractConfig {
   @@index([enabled])
 }
 
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
+// IndexerReplayJob model - durable state for a bounded, per-network replay job
+// (issue #435).
 //
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-consistent multi-resource snapshots are
-// pinned to. Stream, event, and balance reads for a snapshot MUST be filtered to
-// ledgerSequence <= that checkpoint so clients never combine data from different
-// ledgers. When the indexer lags behind the chain tip, the snapshot reports
-// staleness metadata and clients should retry rather than merge results.
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
-
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
-}
-
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
-  id              String   @id @default(uuid())
-  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
-  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
-  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
-  transactionHash String   // Stellar transaction hash
-  ledgerSequence  Int      // Ledger sequence number
-  timestamp       BigInt   // Unix timestamp
-  metadata        String?  // JSON string for additional event data
-  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
-  createdAt       DateTime @default(now())
-
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
-  @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
-  @@index([createdAt])
-  @@index([streamId, timestamp])
-  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
-  // blockchain-ordered event listings. ledger_sequence is the total order on
-  // Stellar — no two events in different ledgers share a sequence number.
-  @@index([streamId, ledgerSequence])
-  // Snapshot index (issue #228): supports ledger-bounded event reads for a
-  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
-  @@index([ledgerSequence])
-}
-
-enum StreamStatus {
-  ACTIVE
-  COMPLETED
-  CANCELLED
-}
-
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
-
-// Organization model - groups wallet-linked members under a shared identity for
-// payroll and subscription workflows (issue #233). Personal wallet ownership and
-// signing authority remain distinct from organization membership: a wallet owns
-// its own key pair and signs on its own behalf; membership only grants the right
-// to act on organization-scoped resources according to a role (issue #234).
+// Each replay job is scoped to a single network passphrase and carries explicit
+// budgets so a large or misconfigured backfill cannot consume unbounded RPC
+// quota or database capacity:
+//   * `maxLedgerRange` bounds how many ledgers the job may traverse.
+//   * `maxRequestsPerSecond` bounds the request rate issued to the RPC.
 //
-// `network` is part of the organization identity so the same slug cannot be
-// reused across Stellar networks to collide on organization-scoped resources
-// (issue #236).
-model Organization {
-  id            String   @id @default(cuid())
-  name          String
-  slug          String
-  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
-  ownerWalletAddress String
-  description   String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+// IndexerEventConflict model - quarantines conflicting duplicate event payloads
+// for review (issue #437).
+//
+// A duplicate event identity (contract + network + ledger + tx + event index)
+// whose canonical payload digest differs from the already-persisted event is a
+// data-integrity conflict, not a harmless replay. Rather than letting whichever
+// write wins silently overwrite evidence, the mismatch is quarantined here with
+// BOTH provenance records preserved:
+//   * `existingDigest` / `existingPayload` capture the canonical event already
+//     persisted (the incumbent).
+//   * `incomingDigest` / `incomingPayload` capture the conflicting duplicate.
+//   * `existingProvenance` / `incomingProvenance` retain exact chain provenance
+//     (provider, ledger, tx hash, event index, paging token) for each side.
+//   * `status` tracks the audited resolution path: PENDING -> RESOLVED_*.
+//     Resolution never deletes the conflicting evidence; it records who decided,
+//     when, and why, and which side was accepted as canonical.
+//   * `affectedRangeStart` / `affectedRangeEnd` bound the ledger range whose
+//     dependent financial projection must be halted until resolution.
+model IndexerEventConflict {
+  id                   String   @id @default(uuid())
+  eventIdentity        String   // Canonical event identity key (contract:network:ledger:tx:index)
+  contractAddress      String
+  networkPassphrase    String
+  ledger               Int
+  txHash               String
+  eventIndex           Int
+  existingDigest       String   // Canonical payload digest of the persisted event
+  incomingDigest       String   // Canonical payload digest of the conflicting duplicate
+  existingPayload      String   // Raw decoded payload of the incumbent event
+  incomingPayload      String   // Raw decoded payload of the conflicting duplicate
+  existingProvenance   String   // JSON provenance record for the incumbent event
+  incomingProvenance   String   // JSON provenance record for the conflicting duplicate
+  affectedRangeStart   Int      // Inclusive ledger where dependent projection must stop
+  affectedRangeEnd     Int      // Inclusive ledger where dependent projection must stop
+  status               String   @default("PENDING") // PENDING | RESOLVED_KEEP_EXISTING | RESOLVED_ACCEPT_INCOMING
+  resolvedBy           String?  // Actor who resolved the conflict (audit trail)
+  resolutionNote       String?  // Rationale recorded with the resolution
+  resolvedAt           DateTime?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
-  members       OrganizationMember[]
-  invitations   OrganizationInvitation[]
-
-  @@unique([slug, network])
-  @@index([network])
-  @@index([ownerWalletAddress])
-}
-
-// OrganizationMember model - a wallet's membership within an organization,
-// carrying the role that determines which organization-scoped actions the
-// wallet may perform (issue #234).
-model OrganizationMember {
-  id             String   @id @default(cuid())
-  organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress  String
-  role           OrganizationRole @default(MEMBER)
-  invitedBy      String?    // Wallet that issued the invitation, if any
-  joinedAt       DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  @@unique([organizationId, walletAddress])
-  @@index([organizationId])
-  @@index([walletAddress])
-}
-
-enum OrganizationRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
-
-// OrganizationInvitation model - a pending membership invitation. Invitations
-// are single-use, time-bound, and can be revoked before acceptance (issue #233).
-model OrganizationInvitation {
-  id               String   @id @default(cuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress    String   // Wallet the invitation is addressed to
-  role             OrganizationRole @default(MEMBER)
-  token            String   @unique // Single-use acceptance token
-  status           OrganizationInvitationStatus @default(PENDING)
-  expiresAt        DateTime
-  acceptedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-
-  @@index([organizationId])
-  @@index([walletAddress])
+  @@unique([eventIdentity, incomingDigest])
   @@index([status])
-}
-
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
+  @@index([contractAddress, networkPassphrase])
+  @@index([affectedRangeStart, affectedRangeEnd])
+  @@index([ledger])
 }

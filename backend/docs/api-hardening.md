@@ -1,12 +1,13 @@
 # API Hardening
 
-This document describes the externally observable behavior, migration path, rollout strategy, and operational impact of five API hardening features:
+This document describes the externally observable behavior, migration path, rollout strategy, and operational impact of six API hardening features:
 
 1. Versioned error envelope and stable machine-readable error codes
 2. Principal-aware rate limits for expensive operations
 3. Stable cursor pagination for stream and event history
 4. Idempotency keys for retryable stream commands
 5. Reusable webhook signature verification (SDK helper)
+6. Explicit API freshness budgets for financial read endpoints
 
 All features are additive and preserve existing public interfaces unless explicitly noted. Where behavior changes, a versioned compatibility plan is provided.
 
@@ -45,6 +46,7 @@ All REST error responses now use a single documented envelope:
 | Not found | `STREAM_NOT_FOUND`, `EVENT_NOT_FOUND` |
 | Rate limiting | `RATE_LIMITED` |
 | Conflict | `CONFLICT`, `IDEMPOTENCY_IN_PROGRESS` |
+| Freshness | `FRESHNESS_BUDGET_EXCEEDED` |
 | Internal | `INTERNAL_ERROR` |
 
 `INTERNAL_ERROR` is the only code returned for unexpected server-side failures. The associated `message` is always a fixed, generic string.
@@ -167,45 +169,64 @@ All cursor failures return HTTP `400` with the standard error envelope and the s
 
 Clients should treat any `INVALID_CURSOR` response identically: discard the cursor and restart from the first page. The specific message is informational and may be refined without a version bump; the `code` is stable.
 
-### Cursor Lifetime
-
-- Cursors are valid for a bounded window (default 24 hours from issuance). The lifetime is configurable per deployment.
-- Expiry is enforced from the signed issued-at/expiry fields, not from any client-supplied value.
-- Cursors are not tied to a session and may be reused across requests within their validity window, provided the query context matches.
-- Signing keys are versioned by key id so keys can be rotated; outstanding cursors remain valid until expiry under their original key id.
-
-### Migration and Rollout
-
-- Cursor pagination is introduced under the API version header. Legacy offset-based pagination remains available during the deprecation window and returns the existing response shape.
-- Clients opt in by sending the version header; the response shape for legacy callers is unchanged.
-- Signed cursors are a strict superset of the previous opaque cursor behavior: clients that pass cursors back verbatim require no change. Clients that previously constructed or mutated cursors will now receive `INVALID_CURSOR`.
-
-### Operational Impact
-
-- Cursor queries use indexed `(createdAt, id)` scans, avoiding deep-offset performance degradation.
-- Cursor encoding is versioned internally so that the format can evolve without breaking outstanding cursors within their validity window.
-- Signature verification is constant-time and cheap; rejected cursors are counted via metrics (`cursor_rejected_total{reason}`) for alerting on tampering or misconfiguration.
-- The signing secret is provided via the existing secret-management path and is never logged or returned to clients.
-
 ---
 
-## 4. Idempotency Keys for Retryable Stream Commands
+## 6. Explicit API Freshness Budgets for Financial Read Endpoints
 
 ### Externally Observable Behavior
 
-Commands that submit on-chain transactions accept an `Idempotency-Key` header:
+Financial read endpoints (balances, summaries, and snapshots) accept an optional `maxStaleness` query parameter expressing the maximum acceptable lag between the chain's observed checkpoint and the data being returned:
 
 ```
-POST /streams/{id}/commands
-Idempotency-Key: 8f14e45f-ceea-467a-...
+GET /accounts/:id/balance?maxStaleness=30s
+GET /accounts/:id/summary?maxStaleness=120
 ```
 
-- A key is bound to the authenticated wallet, the operation type, and a hash of the request body.
-- Retrying with the **same key and identical input** returns the original result (same status and body), without submitting a second transaction.
-- Reusing a key with **changed input** is rejected with `IDEMPOTENCY_KEY_REUSED` (HTTP `409`).
-- A retry that arrives while the original is still in flight returns `IDEMPOTENCY_IN_PROGRESS` (HTTP `409`) with a `Retry-After` hint.
+- `maxStaleness` is a bounded duration. Accepted forms are a positive integer number of seconds (e.g. `120`) or a duration string with `s`/`m`/`h` units (e.g. `30s`, `5m`, `1h`).
+- Bounds: minimum `1s`, maximum `24h`. Values outside the bounds, non-numeric input, zero, or negative values are rejected with HTTP `400` and `VALIDATION_FAILED`.
+- When `maxStaleness` is omitted, the endpoint preserves its existing behavior and returns the newest available data with freshness metadata attached.
 
-### Retention
+### Freshness Failure
 
-- Idempotency records are retained for a bounded window (default 24 hours) after the original request completes. After expiry, the key may be reused as a new request.
-- Retention is durable across instance
+When the observed lag exceeds the requested budget, the request fails rather than returning outdated data. The response uses HTTP `409` with the standard error envelope and the stable code `FRESHNESS_BUDGET_EXCEEDED`:
+
+```json
+{
+  "error": {
+    "code": "FRESHNESS_BUDGET_EXCEEDED",
+    "message": "The requested data is staler than the allowed freshness budget.",
+    "requestId": "req_01HZX8...",
+    "details": [
+      { "field": "observedCheckpoint", "issue": "12345678" },
+      { "field": "observedLagSeconds", "issue": "45" },
+      { "field": "maxStalenessSeconds", "issue": "30" }
+    ]
+  }
+}
+```
+
+The failure always reports the observed checkpoint and the observed lag so callers can decide whether to retry or relax their budget. No partial or best-effort payload is returned alongside a freshness failure.
+
+### Consistent Semantics
+
+The same freshness check applies uniformly across:
+
+- **Direct reads** — the checkpoint is read from the chain/indexer state at request time.
+- **Cached reads** — a cache entry is only served if its recorded checkpoint satisfies the budget; otherwise the request is revalidated against the source or fails with `FRESHNESS_BUDGET_EXCEEDED`.
+- **Multi-resource reads** — the effective checkpoint is the minimum (oldest) checkpoint across all resources in the response, so a single stale resource cannot be masked by fresher siblings.
+
+### Provenance and Authorization
+
+- Freshness checks never alter chain provenance: responses continue to carry the exact chain/network identifier and checkpoint that produced the data.
+- Existing authorization boundaries are unchanged; `maxStaleness` does not grant access to data the caller could not otherwise read.
+- If the upstream RPC is unavailable, the endpoint fails with the existing upstream error code rather than returning cached data as canonical.
+
+### Migration and Rollout
+
+- `maxStaleness` is optional and additive; clients that do not send it see no behavior change.
+- `FRESHNESS_BUDGET_EXCEEDED` is a new stable code in the freshness family; clients should treat it as a retryable-or-relax condition.
+
+### Operational Impact
+
+- Freshness failures are logged with the observed checkpoint and lag for monitoring.
+- Cache hit rates may decrease for callers with tight budgets; this is expected and bounded by the requested budget.
