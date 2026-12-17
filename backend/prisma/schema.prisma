@@ -66,6 +66,82 @@ model Stream {
   @@index([isPaused])
 }
 
+// RemittanceReference model - stable, caller-supplied idempotent reference
+// linking an intended organization payment obligation to the created stream
+// and its eventual recipient withdrawals (issue #418).
+//
+// Scope & immutability:
+//   * A reference is unique per (organizationId, network, reference). The same
+//     reference string may be reused across organizations or networks without
+//     collision, but never twice within the same organization+network.
+//   * Once created, the reference is immutable. Retrying with identical
+//     recipient and amount terms returns the existing record; reusing the
+//     reference with conflicting recipient or amount terms is rejected.
+//   * Amounts are stored in exact base units (i128 as string) and are never
+//     treated as on-chain settlement; the reference only records intent.
+model RemittanceReference {
+  id             String   @id @default(uuid())
+  organizationId String
+  network        String   // Stellar network passphrase identifying the network
+  reference      String   // Caller-supplied idempotent remittance reference
+  recipient      String   // Intended recipient Stellar public key
+  tokenAddress   String   // Token contract address
+  amount         String   // Intended amount in exact base units (i128)
+  streamId       BigInt?  // Created stream, populated once the stream exists
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, network, reference])
+  @@index([organizationId, network])
+  @@index([streamId])
+}
+
+// PaymentState model - monotonic lifecycle for a payment transaction (issue #422).
+//
+// A successful wallet submission is NOT proof of indexing, finality, or
+// settlement. Each transition records an explicit timestamp and the source
+// that produced the evidence, and states only ever advance monotonically:
+//
+//   SUBMITTED -> INDEXED -> FINALIZED -> SETTLED
+//
+// Terminal non-success outcomes (FAILED, EXPIRED, REVERTED) and UNKNOWN are
+// represented explicitly and are never mapped to SETTLED. SETTLED may only be
+// reached from FINALIZED with chain evidence (never from client submission or
+// an SSE event alone). Amounts remain in exact base units (i128 as string)
+// until a documented display/export boundary.
+model PaymentState {
+  id                String    @id @default(uuid())
+  transactionHash   String    @unique
+  network           String    // Stellar network passphrase identifying the network
+  state             PaymentLifecycleState @default(SUBMITTED)
+  source            String    // Evidence source of the latest transition (e.g. "client", "indexer", "sse", "chain")
+  submittedAt       DateTime?
+  indexedAt         DateTime?
+  finalizedAt       DateTime?
+  settledAt         DateTime?
+  failedAt          DateTime?
+  expiredAt         DateTime?
+  revertedAt        DateTime?
+  amount            String?   // Exact base units (i128 as string); never a display value
+  ledger            Int?      // Ledger at which finality/settlement evidence was observed
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([network, state])
+  @@index([state])
+}
+
+enum PaymentLifecycleState {
+  SUBMITTED
+  INDEXED
+  FINALIZED
+  SETTLED
+  FAILED
+  EXPIRED
+  REVERTED
+  UNKNOWN
+}
+
 // StreamReleasePolicy model - verifier-backed conditional release policy (issue #214).
 //
 // A stream may be gated so that accrual/release only happens once a configured
@@ -136,175 +212,10 @@ model IndexerState {
   updatedAt   DateTime @updatedAt
 }
 
-// IndexerContractConfig model - per-contract indexing configuration (issue #247).
+// AccountingPeriod model - an immutable reporting period boundary (issue #419).
 //
-// Each row describes one contract deployment the indexer should follow. The
-// network passphrase is part of the identity, so the same contract address
-// deployed on testnet and mainnet are two distinct configurations with fully
-// isolated cursors, event schemas, and network identity. The legacy singleton
-// `IndexerState` row is retained for backward compatibility; when no
-// configuration exists the worker falls back to it.
-model IndexerContractConfig {
-  id                 String   @id @default(uuid())
-  contractAddress    String   // Soroban contract address (C...)
-  networkPassphrase  String   // Stellar network passphrase identifying the network
-  startLedger        Int      @default(0) // Inclusive ledger to begin indexing from
-  lastLedger         Int      @default(0) // Last ledger successfully processed
-  lastCursor         String?  // Paging token of the last processed event for this deployment
-  eventSchemaVersion Int      @default(1) // Version of the event schema this deployment emits
-  enabled            Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+// Once a period is CLOSED its close record is never rewritten: totals reported
+// for a closed period are frozen so downstream reconciliation stays
+// reproducible. Late or out-of-order events whose ledg
 
-  // Relations
-  events             StreamEvent[]
-
-  @@unique([contractAddress, networkPassphrase])
-  @@index([contractAddress, networkPassphrase])
-  @@index([enabled])
-}
-
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
-//
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-consistent multi-resource snapshots are
-// pinned to. Stream, event, and balance reads for a snapshot MUST be filtered to
-// ledgerSequence <= that checkpoint so clients never combine data from different
-// ledgers. When the indexer lags behind the chain tip, the snapshot reports
-// staleness metadata and clients should retry rather than merge results.
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
-
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
-}
-
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
-  id              String   @id @default(uuid())
-  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
-  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
-  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
-  transactionHash String   // Stellar transaction hash
-  ledgerSequence  Int      // Ledger sequence number
-  timestamp       BigInt   // Unix timestamp
-  metadata        String?  // JSON string for additional event data
-  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
-  createdAt       DateTime @default(now())
-
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
-  @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
-  @@index([createdAt])
-  @@index([streamId, timestamp])
-  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
-  // blockchain-ordered event listings. ledger_sequence is the total order on
-  // Stellar — no two events in different ledgers share a sequence number.
-  @@index([streamId, ledgerSequence])
-  // Snapshot index (issue #228): supports ledger-bounded event reads for a
-  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
-  @@index([ledgerSequence])
-}
-
-enum StreamStatus {
-  ACTIVE
-  COMPLETED
-  CANCELLED
-}
-
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
-
-// Organization model - groups wallet-linked members under a shared identity for
-// payroll and subscription workflows (issue #233). Personal wallet ownership and
-// signing authority remain distinct from organization membership: a wallet owns
-// its own key pair and signs on its own behalf; membership only grants the right
-// to act on organization-scoped resources according to a role (issue #234).
-//
-// `network` is part of the organization identity so the same slug cannot be
-// reused across Stellar networks to collide on organization-scoped resources
-// (issue #236).
-model Organization {
-  id            String   @id @default(cuid())
-  name          String
-  slug          String
-  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
-  ownerWalletAddress String
-  description   String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-
-  members       OrganizationMember[]
-  invitations   OrganizationInvitation[]
-
-  @@unique([slug, network])
-  @@index([network])
-  @@index([ownerWalletAddress])
-}
-
-// OrganizationMember model - a wallet's membership within an organization,
-// carrying the role that determines which organization-scoped actions the
-// wallet may perform (issue #234).
-model OrganizationMember {
-  id             String   @id @default(cuid())
-  organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress  String
-  role           OrganizationRole @default(MEMBER)
-  invitedBy      String?    // Wallet that issued the invitation, if any
-  joinedAt       DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  @@unique([organizationId, walletAddress])
-  @@index([organizationId])
-  @@index([walletAddress])
-}
-
-enum OrganizationRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
-
-// OrganizationInvitation model - a pending membership invitation. Invitations
-// are single-use, time-bound, and can be revoked before acceptance (issue #233).
-model OrganizationInvitation {
-  id               String   @id @default(cuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress    String   // Wallet the invitation is addressed to
-  role             OrganizationRole @default(MEMBER)
-  token            String   @unique // Single-use acceptance token
-  status           OrganizationInvitationStatus @default(PENDING)
-  expiresAt        DateTime
-  acceptedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-
-  @@index([organizationId])
-  @@index([walletAddress])
-  @@index([status])
-}
-
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
-}
+/* … truncated 72 chars — edit only what you need near the top … */
