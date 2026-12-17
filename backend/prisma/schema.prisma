@@ -158,153 +158,60 @@ model IndexerContractConfig {
 
   // Relations
   events             StreamEvent[]
+  closeouts          TreasuryCloseout[]
 
   @@unique([contractAddress, networkPassphrase])
   @@index([contractAddress, networkPassphrase])
   @@index([enabled])
 }
 
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
+// TreasuryCloseout model - network-scoped closeout totals for treasury operators (issue #427).
 //
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-consistent multi-resource snapshots are
-// pinned to. Stream, event, and balance reads for a snapshot MUST be filtered to
-// ledgerSequence <= that checkpoint so clients never combine data from different
-// ledgers. When the indexer lags behind the chain tip, the snapshot reports
-// staleness metadata and clients should retry rather than merge results.
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
+// A closeout is always bound to exactly one network passphrase and one contract
+// deployment. Totals from different networks or deployments are never combined
+// in a single row; a comparison view is a separate, explicitly requested read
+// that aggregates multiple closeout rows. All monetary values are stored as exact
+// base-unit strings (i128) and are never converted to display units here.
+model TreasuryCloseout {
+  id                String   @id @default(uuid())
+  networkPassphrase String   // Stellar network passphrase identifying the network
+  contractAddress   String   // Soroban contract address (C...)
+  configId          String   // IndexerContractConfig this closeout was computed against
+  asOfLedger        Int      // Freshness checkpoint: last ledger included in totals
+  asOfCursor        String?  // Freshness checkpoint: paging token of last included event
+  asOfTime          DateTime // Freshness checkpoint: wall-clock time of computation
+  assetTotals       Json     // Exact base-unit totals per asset (token address -> amount)
+  activeLiabilities Json     // Exact base-unit active liabilities per asset
+  fees              Json     // Exact base-unit fees per asset
+  requestedBy       String?  // Operator identity that requested the closeout
+  createdAt         DateTime @default(now())
 
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
-}
+  config            IndexerContractConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
 
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
-  id              String   @id @default(uuid())
-  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
-  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
-  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
-  transactionHash String   // Stellar transaction hash
-  ledgerSequence  Int      // Ledger sequence number
-  timestamp       BigInt   // Unix timestamp
-  metadata        String?  // JSON string for additional event data
-  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
-  createdAt       DateTime @default(now())
-
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
+  @@index([networkPassphrase, contractAddress])
   @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
+  @@index([asOfLedger])
   @@index([createdAt])
-  @@index([streamId, timestamp])
-  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
-  // blockchain-ordered event listings. ledger_sequence is the total order on
-  // Stellar — no two events in different ledgers share a sequence number.
-  @@index([streamId, ledgerSequence])
-  // Snapshot index (issue #228): supports ledger-bounded event reads for a
-  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
-  @@index([ledgerSequence])
 }
 
-enum StreamStatus {
-  ACTIVE
-  COMPLETED
-  CANCELLED
-}
-
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
-
-// Organization model - groups wallet-linked members under a shared identity for
-// payroll and subscription workflows (issue #233). Personal wallet ownership and
-// signing authority remain distinct from organization membership: a wallet owns
-// its own key pair and signs on its own behalf; membership only grants the right
-// to act on organization-scoped resources according to a role (issue #234).
+// CashFlowForecast model - persisted provenance for a cash-flow projection (issue #424).
 //
-// `network` is part of the organization identity so the same slug cannot be
-// reused across Stellar networks to collide on organization-scoped resources
-// (issue #236).
-model Organization {
-  id            String   @id @default(cuid())
-  name          String
-  slug          String
-  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
-  ownerWalletAddress String
-  description   String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+// A forecast is a model output, never an on-chain balance. Each row records the
+// ledger checkpoint the projection was computed from (`asOfLedger`, `asOfTime`),
+// the assumptions that produced it (rate, schedule, pause, asset metadata), and
+// bounded uncertainty scenarios. All monetary values are stored as exact base-unit
+// strings (i128) and are never converted to display units here.
+model CashFlowForecast {
+  id                String   @id @default(uuid())
+  networkPassphrase String   // Stellar network passphrase identifying the network
+  contractAddress   String   // Soroban contract address (C...)
+  asOfLedger        Int      // Freshness checkpoint: last ledger included in projection
+  asOfTime          DateTime // Freshness checkpoint: wall-clock time of computation
+  assumptions       Json     // Rate, schedule, pause, and asset metadata used
+  scenarios         Json     // Bounded uncertainty scenarios in exact base units
+  createdAt         DateTime @default(now())
 
-  members       OrganizationMember[]
-  invitations   OrganizationInvitation[]
-
-  @@unique([slug, network])
-  @@index([network])
-  @@index([ownerWalletAddress])
-}
-
-// OrganizationMember model - a wallet's membership within an organization,
-// carrying the role that determines which organization-scoped actions the
-// wallet may perform (issue #234).
-model OrganizationMember {
-  id             String   @id @default(cuid())
-  organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress  String
-  role           OrganizationRole @default(MEMBER)
-  invitedBy      String?    // Wallet that issued the invitation, if any
-  joinedAt       DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  @@unique([organizationId, walletAddress])
-  @@index([organizationId])
-  @@index([walletAddress])
-}
-
-enum OrganizationRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
-
-// OrganizationInvitation model - a pending membership invitation. Invitations
-// are single-use, time-bound, and can be revoked before acceptance (issue #233).
-model OrganizationInvitation {
-  id               String   @id @default(cuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress    String   // Wallet the invitation is addressed to
-  role             OrganizationRole @default(MEMBER)
-  token            String   @unique // Single-use acceptance token
-  status           OrganizationInvitationStatus @default(PENDING)
-  expiresAt        DateTime
-  acceptedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-
-  @@index([organizationId])
-  @@index([walletAddress])
-  @@index([status])
-}
-
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
+  @@index([networkPassphrase, contractAddress])
+  @@index([asOfLedger])
+  @@index([createdAt])
 }
