@@ -1,0 +1,77 @@
+openapi: 3.0.3
+info:
+  title: Stream API
+  version: 1.0.0
+  description: |
+    Stream read endpoints support conditional requests using stable resource
+    validators (ETags).
+
+    ## Conditional Requests
+    - Every successful stream read response includes an `ETag` header derived
+      from the canonical resource version and checkpoint identity (never from
+      timestamps).
+    - Clients may send `If-None-Match` with a previously received ETag.
+    - Authorization and ledger freshness requirements are evaluated **before**
+      the conditional request is honored. A client that is not authorized, or
+      whose requested freshness cannot be satisfied, receives the normal error
+      or fresh representation rather than `304 Not Modified`.
+    - `304 Not Modified` is returned only when the current representation is
+      byte-for-byte identical to the representation identified by the supplied
+      validator. Any state update or checkpoint movement produces a new ETag.
+    - Validators are scoped to the specific stream resource and its canonical
+      chain provenance; partial or best-effort results are never presented as
+      canonical and never share a validator with a canonical representation.
+paths:
+  /streams/{streamId}:
+    get:
+      summary: Read a stream representation
+      operationId: getStream
+      parameters:
+        - name: streamId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: If-None-Match
+          in: header
+          required: false
+          description: |
+            Conditional request validator. When the supplied ETag matches the
+            current canonical representation (after authorization and freshness
+            checks pass), the server responds with `304 Not Modified` and no
+            body.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current stream representation.
+          headers:
+            ETag:
+              description: |
+                Stable validator derived from the canonical resource version
+                and checkpoint identity. Changes whenever the representation or
+                checkpoint changes.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+        '304':
+          description: |
+            Not Modified. Returned only when authorization and freshness
+            requirements have been satisfied and the representation is
+            identical to the supplied validator.
+          headers:
+            ETag:
+              description: The matching validator for the unchanged representation.
+              schema:
+                type: string
+        '401':
+          description: Unauthorized. Conditional headers are not evaluated.
+        '403':
+          description: Forbidden. Conditional headers are not evaluated.
+        '412':
+          description: |
+            Precondition Failed. The requested freshness or checkpoint
+            requirement cannot be satisfied by the current canonical state.
