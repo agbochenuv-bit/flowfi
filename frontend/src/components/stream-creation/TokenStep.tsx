@@ -1,11 +1,14 @@
 "use client";
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 export type AssetVerificationStatus =
   | "configured"
   | "verified"
   | "deprecated"
   | "unverified"
+  | "unknown"
+  | "stale"
+  | "quarantined"
   | "blocked";
 
 export interface TokenAssetMetadata {
@@ -15,11 +18,21 @@ export interface TokenAssetMetadata {
   symbol?: string;
   description?: string;
   /** Where the metadata came from, e.g. "asset-list", "issuer-toml", "user-input". */
-  provenance?: string;
+  provenance?: string | {
+    source?: string;
+    trustLevel?: string;
+    fetchedAt?: string | null;
+    staleAt?: string | null;
+    stale?: boolean;
+    malformed?: boolean;
+  };
   /** Network-specific contract / issuer address. */
   address?: string;
   network?: string;
   verification?: AssetVerificationStatus;
+  /** Source-provided metadata timestamps. */
+  updatedAt?: string;
+  staleAt?: string;
   /** Reason supplied by the API when an asset is blocked. */
   blockedReason?: string;
 }
@@ -30,6 +43,8 @@ interface TokenStepProps {
   error?: string;
   /** Assets resolved from the API. Falls back to the built-in list when omitted. */
   assets?: TokenAssetMetadata[];
+  /** Lets the owning workflow invalidate its review when asset identity changes. */
+  onReviewChange: (reviewed: boolean, identity: string | null) => void;
 }
 
 const DEFAULT_TOKENS: TokenAssetMetadata[] = [
@@ -39,7 +54,7 @@ const DEFAULT_TOKENS: TokenAssetMetadata[] = [
     symbol: "USDC",
     description: "USD Coin",
     provenance: "asset-list",
-    verification: "verified",
+    verification: "unknown",
   },
   {
     id: "XLM",
@@ -55,7 +70,7 @@ const DEFAULT_TOKENS: TokenAssetMetadata[] = [
     symbol: "EURC",
     description: "Euro Coin",
     provenance: "asset-list",
-    verification: "verified",
+    verification: "unknown",
   },
 ];
 
@@ -64,6 +79,9 @@ const STATUS_STYLES: Record<AssetVerificationStatus, string> = {
   verified: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
   deprecated: "bg-amber-500/15 text-amber-300 border-amber-500/40",
   unverified: "bg-slate-500/15 text-slate-300 border-slate-500/40",
+  unknown: "bg-slate-500/15 text-slate-300 border-slate-500/40",
+  stale: "bg-amber-500/15 text-amber-300 border-amber-500/40",
+  quarantined: "bg-red-500/15 text-red-300 border-red-500/40",
   blocked: "bg-red-500/15 text-red-300 border-red-500/40",
 };
 
@@ -72,22 +90,86 @@ const STATUS_LABELS: Record<AssetVerificationStatus, string> = {
   verified: "Verified",
   deprecated: "Deprecated",
   unverified: "Unverified",
+  unknown: "Unknown",
+  stale: "Stale",
+  quarantined: "Quarantined",
   blocked: "Blocked",
 };
 
-const isBlocked = (asset: TokenAssetMetadata) =>
-  asset.verification === "blocked";
+function assetIdentity(asset: TokenAssetMetadata): string {
+  return `${asset.network ?? "unknown"}:${asset.address ?? asset.id}`;
+}
+
+function assetStatus(asset: TokenAssetMetadata): AssetVerificationStatus {
+  if (asset.verification === "blocked" || asset.verification === "quarantined") {
+    return asset.verification;
+  }
+  if (asset.provenance && typeof asset.provenance === "object") {
+    if (asset.provenance.malformed) return "quarantined";
+  }
+  if (isStale(asset)) return "stale";
+  if (typeof asset.provenance === "object" && asset.provenance.trustLevel === "verified") {
+    return "verified";
+  }
+  return asset.verification ?? "unknown";
+}
+
+function isStale(asset: TokenAssetMetadata): boolean {
+  if (asset.verification === "stale") return true;
+  if (typeof asset.provenance === "object" && asset.provenance.stale) return true;
+  const staleAt =
+    asset.staleAt ??
+    (typeof asset.provenance === "object" ? asset.provenance.staleAt ?? undefined : undefined);
+  if (!staleAt) return false;
+  const staleTimestamp = Date.parse(staleAt);
+  return Number.isNaN(staleTimestamp) || staleTimestamp <= Date.now();
+}
+
+function isBlocked(asset: TokenAssetMetadata): boolean {
+  const status = assetStatus(asset);
+  return status === "blocked" || status === "quarantined";
+}
+
+function getProvenanceSource(asset: TokenAssetMetadata): string | undefined {
+  if (typeof asset.provenance === "string") return asset.provenance;
+  return asset.provenance?.source;
+}
+
+function getMetadataUpdatedAt(asset: TokenAssetMetadata): string | undefined {
+  if (asset.updatedAt) return asset.updatedAt;
+  if (typeof asset.provenance === "object") {
+    return asset.provenance.fetchedAt ?? undefined;
+  }
+  return undefined;
+}
 
 export const TokenStep: React.FC<TokenStepProps> = ({
   value,
   onChange,
   error,
   assets,
+  onReviewChange,
 }) => {
   const tokens = assets && assets.length > 0 ? assets : DEFAULT_TOKENS;
-  const selectedAsset = tokens.find((token) => token.id === value);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [reviewedIdentity, setReviewedIdentity] = useState<string | null>(null);
+  const onReviewChangeRef = useRef(onReviewChange);
+
+  useEffect(() => {
+    onReviewChangeRef.current = onReviewChange;
+  }, [onReviewChange]);
+
+  const selectedId = pendingId ?? value;
+  const selectedAsset = tokens.find((token) => token.id === selectedId);
+  const selectedIdentity = selectedAsset ? assetIdentity(selectedAsset) : null;
   const selectedBlocked = selectedAsset ? isBlocked(selectedAsset) : false;
-======= 
+  const hasReviewedSelection =
+    selectedIdentity !== null && reviewedIdentity === selectedIdentity;
+
+  useEffect(() => {
+    onReviewChangeRef.current(false, selectedIdentity);
+  }, [selectedIdentity]);
+
   return (
     <div className="space-y-4">
       <div>
@@ -104,12 +186,15 @@ export const TokenStep: React.FC<TokenStepProps> = ({
         aria-describedby={error ? "token-error" : undefined}
       >
         {tokens.map((token) => {
-          const isSelected = value === token.id;
+          const isSelected = selectedId === token.id;
           const blocked = isBlocked(token);
-          const status = token.verification;
+          const status = assetStatus(token);
+          const identity = assetIdentity(token);
+          const source = getProvenanceSource(token);
+          const updatedAt = getMetadataUpdatedAt(token);
           return (
             <button
-              key={token.id}
+              key={identity}
               type="button"
               role="radio"
               aria-checked={isSelected}
@@ -117,7 +202,8 @@ export const TokenStep: React.FC<TokenStepProps> = ({
               disabled={blocked}
               tabIndex={isSelected ? 0 : -1}
               data-token-id={token.id}
-              data-verification={status ?? "unknown"}
+              data-asset-identity={identity}
+              data-verification={status}
               onKeyDown={(event) => {
                 const direction = ["ArrowRight", "ArrowDown"].includes(event.key)
                   ? 1
@@ -142,12 +228,14 @@ export const TokenStep: React.FC<TokenStepProps> = ({
                 const nextOption = options[nextIndex];
                 if (nextOption) {
                   nextOption.focus();
-                  onChange(nextOption.dataset.tokenId ?? "");
+                  setPendingId(nextOption.dataset.tokenId ?? "");
                 }
               }}
               onClick={() => {
                 if (blocked) return;
-                onChange(token.id);
+                setPendingId(token.id);
+                setReviewedIdentity(null);
+                if (assetIdentity(token) !== selectedIdentity) onChange("");
               }}
               className={`p-4 rounded-lg border-2 transition-all text-left ${
                 blocked
@@ -185,34 +273,25 @@ export const TokenStep: React.FC<TokenStepProps> = ({
               )}
 
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                {status ? (
-                  <span
-                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${STATUS_STYLES[status]}`}
-                    data-testid={`token-status-${token.id}`}
-                  >
-                    {STATUS_LABELS[status]}
-                  </span>
-                ) : (
-                  <span
-                    className="inline-flex items-center rounded-full border border-slate-500/40 bg-slate-500/15 px-2 py-0.5 text-[11px] font-medium text-slate-300"
-                    data-testid={`token-status-${token.id}`}
-                  >
-                    Unknown
-                  </span>
-                )}
-                {token.provenance && (
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${STATUS_STYLES[status]}`}
+                  data-testid={`token-status-${token.id}`}
+                >
+                  {STATUS_LABELS[status]}
+                </span>
+                {source && (
                   <span
                     className="inline-flex items-center rounded-full border border-glass-border px-2 py-0.5 text-[11px] text-slate-400"
                     data-testid={`token-provenance-${token.id}`}
                   >
-                    Source: {token.provenance}
+                    Source: {source}
                   </span>
                 )}
               </div>
 
               <dl className="mt-2 space-y-0.5 text-[11px] text-slate-500">
                 <div className="flex gap-1">
-                  <dt className="shrink-0">ID:</dt>
+                  <dt className="shrink-0">Asset ID:</dt>
                   <dd
                     className="font-mono break-all"
                     data-testid={`token-raw-id-${token.id}`}
@@ -220,16 +299,22 @@ export const TokenStep: React.FC<TokenStepProps> = ({
                     {token.id}
                   </dd>
                 </div>
-                {token.address && (
+                <div className="flex gap-1">
+                  <dt className="shrink-0">
+                    {token.network ? `${token.network} contract:` : "Contract:"}
+                  </dt>
+                  <dd
+                    className="font-mono break-all"
+                    data-testid={`token-address-${token.id}`}
+                  >
+                    {token.address ?? token.id}
+                  </dd>
+                </div>
+                {updatedAt && (
                   <div className="flex gap-1">
-                    <dt className="shrink-0">
-                      {token.network ? `${token.network} address:` : "Address:"}
-                    </dt>
-                    <dd
-                      className="font-mono break-all"
-                      data-testid={`token-address-${token.id}`}
-                    >
-                      {token.address}
+                    <dt className="shrink-0">Metadata refreshed:</dt>
+                    <dd>
+                      <time dateTime={updatedAt}>{updatedAt}</time>
                     </dd>
                   </div>
                 )}
@@ -241,7 +326,10 @@ export const TokenStep: React.FC<TokenStepProps> = ({
                   role="note"
                   data-testid={`token-blocked-reason-${token.id}`}
                 >
-                  {token.blockedReason ?? "This asset is blocked and cannot be streamed."}
+                  {token.blockedReason ??
+                    (token.verification === "quarantined"
+                      ? "This asset is quarantined and cannot be streamed."
+                      : "This asset is blocked and cannot be streamed.")}
                 </p>
               )}
             </button>
@@ -257,6 +345,26 @@ export const TokenStep: React.FC<TokenStepProps> = ({
         >
           The selected asset is blocked. Choose a different token to continue.
         </p>
+      )}
+
+      {selectedAsset && !selectedBlocked && (
+        <label className="flex items-start gap-2 text-sm text-slate-300">
+          <input
+            type="checkbox"
+            checked={hasReviewedSelection}
+            onChange={(event) => {
+              const reviewed = event.currentTarget.checked;
+              setReviewedIdentity(reviewed ? selectedIdentity : null);
+              onReviewChange(reviewed, selectedIdentity);
+              onChange(reviewed ? selectedId : "");
+              if (reviewed) setPendingId(null);
+            }}
+            aria-describedby="token-review-details"
+          />
+          <span id="token-review-details">
+            I reviewed this asset&apos;s network, contract address, and verification details.
+          </span>
+        </label>
       )}
 
       {error && (

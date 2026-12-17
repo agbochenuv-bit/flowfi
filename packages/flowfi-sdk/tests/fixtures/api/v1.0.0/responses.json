@@ -1,0 +1,166 @@
+{
+  "apiVersion": "v1.0.0",
+  "apiPrefix": "/v1",
+  "migrationNote": "Initial supported REST contract snapshot; no compatibility migration is required.",
+  "success": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "streamId": 42,
+    "sender": "GABC123XYZ456DEF789GHI012JKL345MNO678PQR901STU234VWX567YZA",
+    "recipient": "GDEF456ABC789GHI012JKL345MNO678PQR901STU234VWX567YZA123BCD",
+    "tokenAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE",
+    "ratePerSecond": "100",
+    "depositedAmount": "10000",
+    "endTime": null,
+    "isActive": true,
+    "isPaused": false,
+    "lastUpdateTime": 1708534800,
+    "pausedAt": null,
+    "startTime": 1708531200,
+    "totalPausedDuration": 0,
+    "withdrawnAmount": "2500",
+    "createdAt": "2024-02-21T12:00:00.000Z",
+    "updatedAt": "2024-02-21T13:00:00.000Z"
+  },
+  "page": {
+    "data": [
+      {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "streamId": 42,
+        "sender": "GABC123XYZ456DEF789GHI012JKL345MNO678PQR901STU234VWX567YZA",
+        "recipient": "GDEF456ABC789GHI012JKL345MNO678PQR901STU234VWX567YZA123BCD",
+        "tokenAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE",
+        "ratePerSecond": "100"
+      }
+    ],
+    "total": 3,
+    "hasMore": true,
+    "limit": 1,
+    "offset": 0
+  },
+  "nullable": {
+    "endTime": null,
+    "pausedAt": null,
+    "event": {
+      "id": "650e8400-e29b-41d4-a716-446655440000",
+      "streamId": 42,
+      "eventType": "WITHDRAWN",
+      "transactionHash": "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6",
+      "ledgerSequence": 12345678,
+      "timestamp": 1708531200,
+      "amount": null,
+      "metadata": null
+    }
+  },
+  "error": {
+    "error": {
+      "code": "VALIDATION_ERROR",
+      "message": "Request validation failed",
+      "requestId": "3f1c2b9e-8a4d-4c6e-9f2a-1b7d5e0c9a83",
+      "version": 1,
+      "details": [
+        {
+          "field": "recipient",
+          "message": "must be a valid Stellar public key",
+          "code": "INVALID_FORMAT"
+        }
+      ]
+    }
+  },
+  "malformedError": {
+    "error": {
+      "code": 42,
+      "version": "1"
+    }
+  },
+  "unknownEnum": {
+    "id": "750e8400-e29b-41d4-a716-446655440000",
+    "streamId": 42,
+    "eventType": "FUTURE_SETTLED",
+    "transactionHash": "b1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6",
+    "ledgerSequence": 12345679,
+    "timestamp": 1708531300
+  },
+  "schemaBaseline": {
+    "infoVersion": "1.0.0",
+    "paths": {
+      "/v1/streams": {
+        "get": {
+          "200": "#/components/schemas/StreamListResponse"
+        }
+      },
+      "/v1/streams/{streamId}": {
+        "get": {
+          "200": "#/components/schemas/Stream"
+        }
+      }
+    },
+    "schemas": {
+      "Stream": {
+        "required": ["id", "streamId", "sender", "recipient", "tokenAddress", "ratePerSecond"],
+        "properties": {
+          "createdAt": ["string", "date-time"],
+          "depositedAmount": ["string", null],
+          "endTime": ["integer", null, true],
+          "id": ["string", "uuid"],
+          "isActive": ["boolean", null],
+          "isPaused": ["boolean", null],
+          "lastUpdateTime": ["integer", null],
+          "pausedAt": ["integer", null, true],
+          "ratePerSecond": ["string", null],
+          "recipient": ["string", null],
+          "sender": ["string", null],
+          "startTime": ["integer", null],
+          "streamId": ["integer", null],
+          "tokenAddress": ["string", null],
+          "totalPausedDuration": ["integer", null],
+          "updatedAt": ["string", "date-time"],
+          "withdrawnAmount": ["string", null]
+        }
+      },
+      "StreamListResponse": {
+        "required": ["data", "total", "hasMore", "limit", "offset"],
+        "properties": {
+          "data": ["array", null, false, "#/components/schemas/Stream"],
+          "hasMore": ["boolean", null],
+          "limit": ["integer", null],
+          "offset": ["integer", null],
+          "total": ["integer", null]
+        }
+      },
+      "StreamEvent": {
+        "required": ["id", "streamId", "eventType", "transactionHash", "ledgerSequence", "timestamp"],
+        "properties": {
+          "amount": ["string", null, true],
+          "createdAt": ["string", "date-time"],
+          "eventType": ["string", null, false, null, ["CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED", "FEE_COLLECTED"]],
+          "id": ["string", "uuid"],
+          "ledgerSequence": ["integer", null],
+          "metadata": ["string", null, true],
+          "streamId": ["integer", null],
+          "timestamp": ["integer", null],
+          "transactionHash": ["string", null]
+        }
+      },
+      "StreamEventListResponse": {
+        "required": ["data", "total", "hasMore"],
+        "properties": {
+          "data": ["array", null, false, "#/components/schemas/StreamEvent"],
+          "hasMore": ["boolean", null],
+          "total": ["integer", null]
+        }
+      },
+      "ErrorEnvelope": {
+        "required": ["error"],
+        "properties": {
+          "error": ["object", null, ["code", "message", "requestId", "version"], {
+            "code": ["string", null, false, null, ["VALIDATION_ERROR", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "RATE_LIMITED", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE", "UPSTREAM_UNAVAILABLE", "INTERNAL_ERROR"]],
+            "details": ["array", null],
+            "message": ["string", null],
+            "requestId": ["string", null],
+            "version": ["integer", null, false, null, [1]]
+          }]
+        }
+      }
+    }
+  }
+}

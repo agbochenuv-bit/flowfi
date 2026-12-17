@@ -61,6 +61,10 @@ export interface BackendStreamEvent
   eventType: StreamEventType;
   amount: string | null;
   createdAt: string;
+  /** Canonicality supplied by history endpoints after ledger reconciliation. */
+  canonicality?: "canonical" | "reverted";
+  /** ID of the replacement canonical event, when the indexer identified one. */
+  replacementEventId?: string | null;
 }
 
 // ---------------------------------------------------------------------------

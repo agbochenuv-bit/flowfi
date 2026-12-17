@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, act } from "@testing-library/react";
+import { render, act, screen } from "@testing-library/react";
 import type { BackendStream } from "@/lib/api-types";
 
 // Mock the toast singleton so we can assert on polling outcomes (success/timeout).
@@ -8,6 +8,10 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 vi.mock("@/lib/transaction-feedback", () => ({
+  getTransactionRecoveryGuidance: vi.fn(() => ({
+    message: "Check transaction status before retrying. The result may be unknown.",
+    retrySafe: false,
+  })),
   transactionSuccessToast: vi.fn(),
 }));
 
@@ -91,6 +95,31 @@ describe("renderChanges", () => {
 describe("checkConfirmation", () => {
   it("confirms immediately when there are no expected changes", () => {
     expect(checkConfirmation(makeStream(), undefined)).toBe(true);
+  });
+
+  describe("transaction error recovery", () => {
+    it("announces recovery guidance and hides blind retry for an uncertain submission", () => {
+      const onRetry = vi.fn();
+      render(
+        <TransactionTracker
+          status="failed"
+          action="withdraw"
+          errorCode="SUBMISSION_OUTCOME_UNKNOWN"
+          txHash="safe-public-transaction-reference"
+          onRetry={onRetry}
+        />,
+      );
+
+      expect(screen.getByTestId("transaction-recovery-guidance")).toHaveTextContent(
+        "Check transaction status before retrying",
+      );
+      expect(screen.getByText(/Support reference:/)).toHaveTextContent(
+        "safe-public-transaction-reference",
+      );
+      expect(
+        screen.queryByRole("button", { name: /retry transaction/i }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   it.each([

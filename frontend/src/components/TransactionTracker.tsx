@@ -3,7 +3,10 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { Loader2, CheckCircle, XCircle, ExternalLink, RefreshCw, Clock, Ban, FileSearch } from "lucide-react";
 import toast from "react-hot-toast";
-import { transactionSuccessToast } from "@/lib/transaction-feedback";
+import {
+  getTransactionRecoveryGuidance,
+  transactionSuccessToast,
+} from "@/lib/transaction-feedback";
 import type { BackendStream } from "@/lib/api-types";
 import { formatAmount } from "@/utils/amount";
 import { getApiBaseUrl } from "@/lib/api/_shared";
@@ -111,6 +114,7 @@ export default function TransactionTracker({
   const [pollCount, setPollCount] = useState(0);
   const [streamData, setStreamData] = useState<BackendStream | null>(null);
   const [previousStreamData, setPreviousStreamData] = useState<BackendStream | null>(null);
+  const recoveryGuidance = getTransactionRecoveryGuidance(errorCode);
 
   // Capture initial stream state when entering confirming state
   useEffect(() => {
@@ -398,15 +402,27 @@ export default function TransactionTracker({
                 </code>
               </div>
             )}
+            {txHash && (
+              <p className="text-xs text-slate-400">
+                Support reference: <code className="break-all">{txHash}</code>
+              </p>
+            )}
             {error && (
               <p className="text-sm text-red-300 bg-red-500/10 p-3 rounded-lg">
                 {error}
               </p>
             )}
+            <p
+              className="text-sm text-amber-200"
+              role="status"
+              aria-live="polite"
+              data-testid="transaction-recovery-guidance"
+            >
+              {recoveryGuidance.message}
+            </p>
           </div>
 
-          {/* Retry button */}
-          {onRetry && (
+          {onRetry && recoveryGuidance.retrySafe && (
             <button
               onClick={onRetry}
               className="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500/20 text-red-400 hover:bg-red-500/30 transition"

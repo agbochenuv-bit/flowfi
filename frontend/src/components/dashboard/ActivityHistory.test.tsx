@@ -45,9 +45,13 @@ describe("ActivityHistory CSV export", () => {
       {
         "Stream ID": 12345,
         "Event Type": "CREATED",
-        "Amount": "1000",
-        "Timestamp": "2023-11-14T22:13:20.000Z",
+        "Amount (raw)": "10000000000",
+        "Timestamp (unix)": 1700000000,
+        "Timestamp (ISO)": "2023-11-14T22:13:20.000Z",
         "Tx Hash": "",
+        "Canonicality": "canonical",
+        "Replacement Event ID": "",
+        "Note": "",
       },
     ]);
   });
@@ -77,7 +81,17 @@ describe("ActivityHistory CSV export", () => {
 
     const lines = csv.split("\n");
     expect(lines[0]).toBe(
-      "Stream ID,Event Type,Amount,Timestamp,Tx Hash"
+      [
+        "Stream ID",
+        "Event Type",
+        "Amount (raw)",
+        "Timestamp (unix)",
+        "Timestamp (ISO)",
+        "Tx Hash",
+        "Canonicality",
+        "Replacement Event ID",
+        "Note",
+      ].join(","),
     );
     // Second row's Tx Hash contains a comma and double-quote and must be quoted + escaped.
     expect(lines[2]).toContain('"abc,def""ghi"');
@@ -97,9 +111,7 @@ describe("ActivityHistory CSV export", () => {
 
   it("preserves an event node when an earlier event is prepended", () => {
     const retainedEvent = makeEvent({ id: "evt-retained" });
-    const { container, rerender } = render(
-      <ActivityHistory events={[retainedEvent]} />,
-    );
+    const { container, rerender } = render(<ActivityHistory events={[retainedEvent]} />);
     const retainedNode = container.querySelector('[data-event-id="evt-retained"]');
 
     rerender(
@@ -108,7 +120,9 @@ describe("ActivityHistory CSV export", () => {
       />,
     );
 
-    expect(container.querySelector('[data-event-id="evt-retained"]')).toBe(retainedNode);
+    expect(container.querySelector('[data-event-id="evt-retained"]')).toBe(
+      retainedNode,
+    );
   });
 
   it("keeps large timelines bounded and keyboard-focusable", () => {
@@ -120,5 +134,56 @@ describe("ActivityHistory CSV export", () => {
     const timeline = screen.getByRole("list", { name: "Activity timeline" });
     expect(timeline).toHaveAttribute("tabindex", "0");
     expect(timeline.querySelectorAll('[role="listitem"]').length).toBeLessThan(60);
+  });
+
+  it("labels reverted events, links replacements, and never shows them as settled transactions", () => {
+    const reverted = makeEvent({
+      id: "evt-reverted",
+      transactionHash: "orphaned-hash",
+      canonicality: "reverted",
+      replacementEventId: "evt-canonical",
+    });
+    const replacement = makeEvent({
+      id: "evt-canonical",
+      transactionHash: "canonical-hash",
+    });
+    const { container } = render(
+      <ActivityHistory events={[reverted, replacement]} />,
+    );
+
+    expect(screen.getByTestId("activity-correction-notice")).toHaveTextContent(
+      "1 event was reverted",
+    );
+    expect(screen.getByTestId("event-reverted-evt-reverted")).toHaveTextContent(
+      "not settled",
+    );
+    expect(
+      screen.getByRole("link", { name: "View replacement canonical event" }),
+    ).toHaveAttribute(
+      "href",
+      "#activity-event-evt-canonical",
+    );
+    expect(
+      container.querySelector('[data-event-id="evt-reverted"] a[target="_blank"]'),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /export csv/i }));
+    const [rows] = vi.mocked(downloadCSV).mock.calls[0]!;
+    expect(rows[0]).toMatchObject({
+      Canonicality: "reverted",
+      "Replacement Event ID": "evt-canonical",
+    });
+  });
+
+  it("explains when a reverted event has no replacement", () => {
+    render(
+      <ActivityHistory
+        events={[makeEvent({ canonicality: "reverted", replacementEventId: null })]}
+      />,
+    );
+
+    expect(
+      screen.getByText("No replacement canonical event is available yet."),
+    ).toBeInTheDocument();
   });
 });

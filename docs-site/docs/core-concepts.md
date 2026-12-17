@@ -22,6 +22,26 @@ unlock curve. Three curves ship today:
 claimable amount and never reverts funds that already accrued. Pausing freezes
 accrual at `paused_at`.
 
+## Token identity and verification
+
+Asset symbols and names are display hints, not unique identifiers. Review the
+network and canonical contract/issuer address before selecting an asset.
+Metadata status is distinct from identity: unknown, stale, and quarantined
+metadata must remain visible, and a quarantined asset cannot be selected.
+Changing the selected network or contract requires a renewed review. Source and
+refresh timestamps explain where the displayed metadata came from; they do not
+change on-chain amounts or establish settlement.
+
+## Recovering from transaction errors
+
+Use machine-readable error codes for next steps: reconnect or switch networks
+when wallet context is invalid, add funds or approve allowance when required,
+and refresh/review the stream after a stale-state response. Retry is offered
+only for known failures whose outcome is definitive. If submission status is
+unknown or an error code is not recognized, check the transaction reference and
+reconcile with the network before starting another write; an uncertain result
+must never trigger an automatic duplicate transaction.
+
 ## Conditional streams (#1482)
 
 `create_conditional_stream` escrows funds against `ConditionalMilestone`

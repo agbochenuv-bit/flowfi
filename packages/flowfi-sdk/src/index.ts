@@ -42,6 +42,15 @@ export type {
   StreamEventType,
 } from './events.js';
 export type { OperationOptions } from './cancellation.js';
+export type {
+  ApiV1ErrorDetail,
+  ApiV1ErrorEnvelope,
+  ApiV1Stream,
+  ApiV1StreamEvent,
+  ApiV1StreamEventListResponse,
+  ApiV1StreamListResponse,
+} from './api-types.js';
+export { isApiV1ErrorEnvelope } from './api-types.js';
 
 export {
   pollTransactionWithRetry,

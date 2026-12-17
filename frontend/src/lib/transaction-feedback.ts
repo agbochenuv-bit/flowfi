@@ -141,4 +141,80 @@ export function transactionFailedToast(
   return toast.error(message, buildTransactionCenterAction(options));
 }
 
+export interface TransactionRecoveryGuidance {
+  message: string;
+  retrySafe: boolean;
+}
+
+const RECOVERY_GUIDANCE: Record<string, TransactionRecoveryGuidance> = {
+  WALLET_NOT_AUTHENTICATED: {
+    message: "Reconnect your wallet, then review the transaction again.",
+    retrySafe: false,
+  },
+  WALLET_NOT_AUTHORIZED: {
+    message: "Approve this action in your wallet, then review it again.",
+    retrySafe: false,
+  },
+  SESSION_REVOKED: {
+    message: "Reconnect your wallet to start a new authorized session.",
+    retrySafe: false,
+  },
+  NETWORK_MISMATCH: {
+    message: "Switch to the required network, refresh the stream, and review again.",
+    retrySafe: false,
+  },
+  SOROBAN_RPC_UNAVAILABLE: {
+    message:
+      "The network could not confirm the result. Check transaction status before retrying.",
+    retrySafe: false,
+  },
+  SUBMISSION_OUTCOME_UNKNOWN: {
+    message:
+      "The submission result is unknown. Reconcile its status before starting another transaction.",
+    retrySafe: false,
+  },
+  TOKEN_METADATA_UNKNOWN: {
+    message: "Refresh asset details and verify the contract address before continuing.",
+    retrySafe: false,
+  },
+  INSUFFICIENT_BALANCE: {
+    message: "Add funds to the connected wallet, then retry this action.",
+    retrySafe: true,
+  },
+  INSUFFICIENT_ALLOWANCE: {
+    message: "Approve the required token allowance, then retry this action.",
+    retrySafe: true,
+  },
+  STREAM_STATE_STALE: {
+    message: "Refresh the stream and review the current state before continuing.",
+    retrySafe: false,
+  },
+  STREAM_VERSION_MISMATCH: {
+    message: "The stream changed after review. Refresh it and confirm the action again.",
+    retrySafe: false,
+  },
+  INVALID_AMOUNT: {
+    message: "Correct the amount and review the transaction details again.",
+    retrySafe: false,
+  },
+  AMOUNT_EXCEEDS_CLAIMABLE: {
+    message: "Refresh the available amount and review the transaction again.",
+    retrySafe: false,
+  },
+};
+
+const UNKNOWN_RECOVERY_GUIDANCE: TransactionRecoveryGuidance = {
+  message: "Check transaction status before retrying. The result may be unknown.",
+  retrySafe: false,
+};
+
+/** Resolves stable error codes to recovery steps; unknown codes never offer a blind retry. */
+export function getTransactionRecoveryGuidance(
+  errorCode?: string | null,
+): TransactionRecoveryGuidance {
+  return errorCode
+    ? RECOVERY_GUIDANCE[errorCode] ?? UNKNOWN_RECOVERY_GUIDANCE
+    : UNKNOWN_RECOVERY_GUIDANCE;
+}
+
 export { SOUND_STORAGE_KEY };

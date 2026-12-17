@@ -62,6 +62,10 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 vi.mock("@/lib/transaction-feedback", () => ({
+  getTransactionRecoveryGuidance: vi.fn(() => ({
+    message: "Check transaction status before retrying. The result may be unknown.",
+    retrySafe: false,
+  })),
   transactionSuccessToast: (...args: unknown[]) => mockTransactionSuccessToast(...args),
 }));
 

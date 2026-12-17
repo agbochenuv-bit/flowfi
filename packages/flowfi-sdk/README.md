@@ -148,7 +148,11 @@ Keep the spec fresh before regenerating:
 cd backend && npm run codegen:openapi
 ```
 
-## Using the REST SDK
+## REST API version support
+
+The SDK's REST wire types and contract fixtures currently support the FlowFi
+`/v1` API (OpenAPI document version `1.0.0`). Select that API version in the
+base path supplied to the generated REST client; for example:
 
 ```ts
 import { StreamsApi, Configuration } from '@flowfi/sdk';
@@ -156,6 +160,24 @@ import { StreamsApi, Configuration } from '@flowfi/sdk';
 const api = new StreamsApi(new Configuration({ basePath: 'https://api.flowfi.io/v1' }));
 const { data } = await api.getStream(1);
 ```
+
+There is no automatic version negotiation or fallback. Do not silently switch
+the base path when upgrading; choose a supported API version explicitly.
+Unknown event and error codes are represented as strings so clients can handle
+new server values without rejecting otherwise valid responses.
+
+Versioned, deterministic response fixtures live under
+`tests/fixtures/api/<openapi-version>/`. The SDK contract tests compare the
+selected OpenAPI response shapes with the pinned baseline and check success,
+pagination, nullable values, error envelopes, malformed errors, and unknown
+enum values. If an API contract change is intentional, update or add the
+versioned fixture and baseline and write its compatibility/migration note in
+that fixture before updating generated client types. Keep old fixture versions
+for every API version the SDK continues to support.
+
+These REST contract types and tests do not alter the Soroban transaction
+builder, retry behavior, signer authority, replay behavior, or transaction
+intent.
 
 ## Testing
 
@@ -165,7 +187,8 @@ cd packages/flowfi-sdk && npm test
 
 `tests/client.test.ts` covers builders, simulation assembly, fee padding, all
 three signers, and every `FlowFiClient` method with mocked RPC/signer shims
-(no network I/O).
+(no network I/O). `tests/api-contract.test.ts` checks the versioned REST
+fixtures against the committed OpenAPI contract; it performs no network I/O.
 
 [openapi-generator]: https://openapi-generator.tech/
 ### React stream lifecycle

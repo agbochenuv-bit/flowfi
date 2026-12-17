@@ -95,8 +95,6 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
 
   const exportToCSV = useCallback(() => {
     setExportStatus("exporting");
-    // Exports keep canonical raw values (smallest-unit amount, Unix timestamp)
-    // so downstream tooling is never affected by locale formatting.
     const rows = events.map((event) => ({
       "Stream ID": event.streamId,
       "Event Type": event.eventType,
@@ -104,6 +102,8 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
       "Timestamp (unix)": event.timestamp,
       "Timestamp (ISO)": new Date(event.timestamp * 1000).toISOString(),
       "Tx Hash": event.transactionHash || "",
+      "Canonicality": event.canonicality ?? "canonical",
+      "Replacement Event ID": event.replacementEventId ?? "",
       // Annotations are local-only; they are included in the user-initiated
       // export but never sent to the backend or published on-chain.
       "Note": annotations[event.id] ?? "",
@@ -114,6 +114,8 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
     // Reset after screen readers have had time to announce
     setTimeout(() => setExportStatus("idle"), 3000);
   }, [events, annotations]);
+
+  const revertedEvents = events.filter((event) => event.canonicality === "reverted");
 
   const renderEventMessage = (event: BackendStreamEvent): React.ReactNode => {
     const rawAmount = event.amount ?? "0";
@@ -175,6 +177,30 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
       default:
         return <>Event on Stream {link}</>;
     }
+  };
+
+  const renderCanonicality = (event: BackendStreamEvent): React.ReactNode => {
+    if (event.canonicality !== "reverted") return null;
+    const replacement = event.replacementEventId;
+    return (
+      <div
+        className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200"
+        role="note"
+        data-testid={`event-reverted-${event.id}`}
+      >
+        <p className="font-semibold">Reverted event — not settled</p>
+        {replacement ? (
+          <a
+            href={`#activity-event-${encodeURIComponent(replacement)}`}
+            className="mt-1 inline-block underline underline-offset-2"
+          >
+            View replacement canonical event
+          </a>
+        ) : (
+          <p className="mt-1">No replacement canonical event is available yet.</p>
+        )}
+      </div>
+    );
   };
 
   const renderAnnotation = (event: BackendStreamEvent): React.ReactNode => {
@@ -296,6 +322,19 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
         {exportStatus === "complete" && "Export complete."}
       </div>
 
+      {revertedEvents.length > 0 && (
+        <div
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200"
+          role="status"
+          aria-live="polite"
+          data-testid="activity-correction-notice"
+        >
+          Ledger correction: {revertedEvents.length} event
+          {revertedEvents.length === 1 ? " was" : "s were"} reverted. Settled
+          history reflects canonical events only.
+        </div>
+      )}
+
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs text-slate-400">
           {formatEventCount(events.length)}
@@ -330,6 +369,7 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
               return (
                 <div
                   key={event.id}
+                  id={`activity-event-${encodeURIComponent(event.id)}`}
                   ref={virtualizer.measureElement}
                   data-index={virtualRow.index}
                   data-event-id={event.id}
@@ -343,7 +383,9 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
                     width: "100%",
                     transform: `translateY(${virtualRow.start}px)`,
                   }}
-                  className="relative flex items-center justify-between md:justify-normal md:odd:flex-row-reverse group mb-4"
+                  className={`relative flex items-center justify-between md:justify-normal md:odd:flex-row-reverse group mb-4 ${
+                    event.canonicality === "reverted" ? "opacity-80" : ""
+                  }`}
                 >
                   {/* Dot */}
                   <div className="flex items-center justify-center w-10 h-10 rounded-full border border-slate-700 bg-slate-900 text-accent shadow shrink-0 md:order-1 md:group-odd:-translate-x-1/2 md:group-even:translate-x-1/2">
@@ -351,6 +393,7 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
                   </div>
                   {/* Content Card */}
                   <div className="w-[calc(100%-4rem)] md:w-[calc(50%-2.5rem)] p-4 bg-white/5 border border-glass-border rounded-xl hover:bg-white/10 transition-colors shadow-xl">
+                    {renderCanonicality(event)}
                     <div className="flex flex-col sm:flex-row justify-between items-start mb-2 gap-2">
                       <div>
                         <p className="text-white font-medium text-sm sm:text-base">
@@ -371,7 +414,7 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
 
                     {renderAnnotation(event)}
 
-                    {event.transactionHash && (
+                    {event.transactionHash && event.canonicality !== "reverted" && (
                       <div className="mt-4 pt-4 border-t border-white/5 flex items-center justify-between">
                         {eventTypeToAction(event.eventType) && (
                           <TransactionTracker
@@ -403,9 +446,12 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
           {events.map((event) => (
             <div
               key={event.id}
+              id={`activity-event-${encodeURIComponent(event.id)}`}
               data-event-id={event.id}
               role="listitem"
-              className="relative flex items-center justify-between md:justify-normal md:odd:flex-row-reverse group"
+              className={`relative flex items-center justify-between md:justify-normal md:odd:flex-row-reverse group ${
+                event.canonicality === "reverted" ? "opacity-80" : ""
+              }`}
             >
               {/* Dot */}
               <div className="flex items-center justify-center w-10 h-10 rounded-full border border-slate-700 bg-slate-900 text-accent shadow shrink-0 md:order-1 md:group-odd:-translate-x-1/2 md:group-even:translate-x-1/2">
@@ -413,6 +459,7 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
               </div>
               {/* Content Card */}
               <div className="w-[calc(100%-4rem)] md:w-[calc(50%-2.5rem)] p-4 bg-white/5 border border-glass-border rounded-xl hover:bg-white/10 transition-colors shadow-xl">
+                {renderCanonicality(event)}
                 <div className="flex flex-col sm:flex-row justify-between items-start mb-2 gap-2">
                   <div>
                     <p className="text-white font-medium text-sm sm:text-base">
@@ -433,7 +480,7 @@ export const ActivityHistory: React.FC<ActivityHistoryProps> = ({
 
                 {renderAnnotation(event)}
 
-                {event.transactionHash && (
+                {event.transactionHash && event.canonicality !== "reverted" && (
                   <div className="mt-4 pt-4 border-t border-white/5 flex items-center justify-between">
                     {eventTypeToAction(event.eventType) && (
                       <TransactionTracker
