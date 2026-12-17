@@ -144,6 +144,12 @@ model IndexerState {
 // isolated cursors, event schemas, and network identity. The legacy singleton
 // `IndexerState` row is retained for backward compatibility; when no
 // configuration exists the worker falls back to it.
+//
+// Completeness watermark (issue #432): `lastLedger`/`lastCursor` describe how far
+// the worker has *processed*; they do not prove that every expected event page
+// for a ledger range was consumed. The watermark fields below are advanced only
+// after all pages of a range are persisted and the cursor transaction commits,
+// so a partially ingested batch is visible as incomplete rather than healthy.
 model IndexerContractConfig {
   id                 String   @id @default(uuid())
   contractAddress    String   // Soroban contract address (C...)
@@ -156,155 +162,72 @@ model IndexerContractConfig {
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
-  // Relations
-  events             StreamEvent[]
+  // Completeness watermark (issue #432). Nullable so existing rows migrate
+  // without a backfill and are reported as incomplete until a full range commits.
+  watermarkLedgerFrom   Int?      // First ledger covered by the last committed complete range
+  watermarkLedgerTo     Int?      // Last ledger covered by the last committed complete range
+  watermarkCursor       String?   // Cursor at the end of the last committed complete range
+  watermarkCommittedAt  DateTime? // When the last complete range was committed
+
+  // Canonicality-change records (issue #433): durable, append-only log of
+  // canonical-chain rollbacks affecting this deployment. Each record captures
+  // the exact reverted ledger range and the identities of the events that were
+  // reverted, so every derived data product (caches, webhook deliveries,
+  // exports, SSE clients) can be invalidated or compensated idempotently.
+  canonicalityChanges CanonicalityChange[]
 
   @@unique([contractAddress, networkPassphrase])
-  @@index([contractAddress, networkPassphrase])
   @@index([enabled])
+  @@index([lastLedger])
 }
 
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
+// CanonicalityChange model - durable record of a canonical-chain rollback (issue #433).
 //
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-consistent multi-resource snapshots are
-// pinned to. Stream, event, and balance reads for a snapshot MUST be filtered to
-// ledgerSequence <= that checkpoint so clients never combine data from different
-// ledgers. When the indexer lags behind the chain tip, the snapshot reports
-// staleness metadata and clients should retry rather than merge results.
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
+// Emitted whenever the indexer detects that previously ingested ledgers are no
+// longer canonical. The record is append-only and carries exact chain provenance
+// (network, contract, ledger range, and the identities of reverted events) so
+// downstream consumers can invalidate or compensate deterministically. A unique
+// `dedupeKey` makes emission idempotent across retries and worker restarts.
+model CanonicalityChange {
+  id                String   @id @default(uuid())
+  configId          String
+  networkPassphrase String   // Exact chain provenance for the rollback
+  contractAddress   String
+  ledgerFrom        Int      // Inclusive first reverted ledger
+  ledgerTo          Int      // Inclusive last reverted ledger
+  revertedEventIds  String[] // Identities of the events invalidated by this rollback
+  reason            String?  // Optional operator/worker-supplied reason
+  dedupeKey         String   @unique // Idempotency key for emission
+  detectedAt        DateTime @default(now())
+  createdAt         DateTime @default(now())
 
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
+  config            IndexerContractConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+  propagations      CanonicalityPropagation[]
+
+  @@index([configId, detectedAt])
+  @@index([ledgerFrom, ledgerTo])
 }
 
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
-  id              String   @id @default(uuid())
-  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
-  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
-  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
-  transactionHash String   // Stellar transaction hash
-  ledgerSequence  Int      // Ledger sequence number
-  timestamp       BigInt   // Unix timestamp
-  metadata        String?  // JSON string for additional event data
-  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
-  createdAt       DateTime @default(now())
-
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
-  @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
-  @@index([createdAt])
-  @@index([streamId, timestamp])
-  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
-  // blockchain-ordered event listings. ledger_sequence is the total order on
-  // Stellar — no two events in different ledgers share a sequence number.
-  @@index([streamId, ledgerSequence])
-  // Snapshot index (issue #228): supports ledger-bounded event reads for a
-  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
-  @@index([ledgerSequence])
-}
-
-enum StreamStatus {
-  ACTIVE
-  COMPLETED
-  CANCELLED
-}
-
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
-
-// Organization model - groups wallet-linked members under a shared identity for
-// payroll and subscription workflows (issue #233). Personal wallet ownership and
-// signing authority remain distinct from organization membership: a wallet owns
-// its own key pair and signs on its own behalf; membership only grants the right
-// to act on organization-scoped resources according to a role (issue #234).
+// CanonicalityPropagation model - per-consumer invalidation/compensation state (issue #433).
 //
-// `network` is part of the organization identity so the same slug cannot be
-// reused across Stellar networks to collide on organization-scoped resources
-// (issue #236).
-model Organization {
-  id            String   @id @default(cuid())
-  name          String
-  slug          String
-  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
-  ownerWalletAddress String
-  description   String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+// One row per (canonicality change, derived consumer). Handlers are idempotent:
+// a consumer is marked `COMPLETED` only after its invalidation/compensation has
+// been durably applied, and `FAILED` rows are retried with bounded work. A
+// partially propagated rollback is therefore visible as non-canonical rather
+// than silently appearing healthy.
+model CanonicalityPropagation {
+  id                  String   @id @default(uuid())
+  changeId            String
+  consumer            String   // "CACHE" | "WEBHOOK" | "EXPORT" | "SSE"
+  status              String   @default("PENDING") // "PENDING" | "COMPLETED" | "FAILED"
+  attempts            Int      @default(0)
+  lastError           String?
+  completedAt         DateTime?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
-  members       OrganizationMember[]
-  invitations   OrganizationInvitation[]
+  change              CanonicalityChange @relation(fields: [changeId], references: [id], onDelete: Cascade)
 
-  @@unique([slug, network])
-  @@index([network])
-  @@index([ownerWalletAddress])
-}
-
-// OrganizationMember model - a wallet's membership within an organization,
-// carrying the role that determines which organization-scoped actions the
-// wallet may perform (issue #234).
-model OrganizationMember {
-  id             String   @id @default(cuid())
-  organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress  String
-  role           OrganizationRole @default(MEMBER)
-  invitedBy      String?    // Wallet that issued the invitation, if any
-  joinedAt       DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-
-  @@unique([organizationId, walletAddress])
-  @@index([organizationId])
-  @@index([walletAddress])
-}
-
-enum OrganizationRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
-
-// OrganizationInvitation model - a pending membership invitation. Invitations
-// are single-use, time-bound, and can be revoked before acceptance (issue #233).
-model OrganizationInvitation {
-  id               String   @id @default(cuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress    String   // Wallet the invitation is addressed to
-  role             OrganizationRole @default(MEMBER)
-  token            String   @unique // Single-use acceptance token
-  status           OrganizationInvitationStatus @default(PENDING)
-  expiresAt        DateTime
-  acceptedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-
-  @@index([organizationId])
-  @@index([walletAddress])
+  @@unique([changeId, consumer])
   @@index([status])
-}
-
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
 }
