@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { ArrowLeft, Calendar as CalendarIcon, Filter } from "lucide-react";
 import { useWallet } from "@/context/wallet-context";
@@ -8,6 +8,7 @@ import { getApiBaseUrl } from "@/lib/api/_shared";
 import { logger } from "@/lib/logger";
 import { CalendarView } from "@/components/dashboard/CalendarView";
 import { CashflowChart } from "@/components/dashboard/CashflowChart";
+import type { FinancialDataFreshness, FinancialFreshnessState } from "@/lib/financial-freshness";
 
 interface Stream {
   id: string;
@@ -27,67 +28,125 @@ interface Stream {
 
 const API_BASE_URL = `${getApiBaseUrl()}/v1`;
 
+function parseFreshness(value: unknown): FinancialDataFreshness | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const states: FinancialFreshnessState[] = ["fresh", "stale", "degraded", "unknown"];
+  if (
+    typeof record.source !== "string" ||
+    !states.includes(record.freshness as FinancialFreshnessState) ||
+    typeof record.stale !== "boolean" ||
+    typeof record.evaluatedAt !== "string" ||
+    typeof record.finality !== "string"
+  ) {
+    return null;
+  }
+  return {
+    source: record.source,
+    freshness: record.freshness as FinancialFreshnessState,
+    stale: record.stale,
+    indexedAt: typeof record.indexedAt === "string" ? record.indexedAt : null,
+    evaluatedAt: record.evaluatedAt,
+    indexedLedger: typeof record.indexedLedger === "number" ? record.indexedLedger : null,
+    verifiedCheckpointLedger:
+      typeof record.verifiedCheckpointLedger === "number"
+        ? record.verifiedCheckpointLedger
+        : null,
+    finality: record.finality,
+    staleThresholdSeconds:
+      typeof record.staleThresholdSeconds === "number"
+        ? record.staleThresholdSeconds
+        : undefined,
+  };
+}
+
 export default function DashboardCalendarPage() {
   const { session, isHydrated } = useWallet();
+  const publicKey = session?.publicKey;
   const [streams, setStreams] = useState<Stream[]>([]);
+  const [freshness, setFreshness] = useState<FinancialDataFreshness | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const activeRequest = useRef<AbortController | null>(null);
 
   // Filters
   const [selectedToken, setSelectedToken] = useState("all");
   const [direction, setDirection] = useState<"all" | "incoming" | "outgoing">("all");
   const [projectionDays, setProjectionDays] = useState<7 | 30 | 90>(30);
 
-  // Load streams on mount / wallet change
-  useEffect(() => {
-    if (!isHydrated || !session?.publicKey) return;
+  const loadStreams = useCallback(async () => {
+    activeRequest.current?.abort();
+    if (!publicKey) {
+      setStreams([]);
+      setFreshness(null);
+      setLoading(false);
+      return;
+    }
 
     const controller = new AbortController();
+    activeRequest.current = controller;
+    setLoading(true);
+    setError(null);
 
-    void (async () => {
-      try {
-        const response = await fetch(
-          `${API_BASE_URL}/streams?user=${session!.publicKey}`,
-          { signal: controller.signal }
-        );
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/streams?user=${encodeURIComponent(publicKey)}`,
+        { signal: controller.signal },
+      );
+      if (!response.ok) throw new Error("Failed to fetch streams");
 
-        if (!response.ok) {
-          throw new Error("Failed to fetch streams");
-        }
+      const data: unknown = await response.json();
+      const payload =
+        data && typeof data === "object" && !Array.isArray(data)
+          ? (data as Record<string, unknown>)
+          : null;
+      const streamList = Array.isArray(data)
+        ? data
+        : Array.isArray(payload?.data)
+          ? payload.data
+          : [];
 
-        const data = await response.json();
-        const streamList = Array.isArray(data) ? data : data.data ?? [];
+      const mappedStreams: Stream[] = streamList.map((value: unknown) => {
+        const stream = value as Record<string, unknown>;
+        return {
+          id: String(stream.id ?? ""),
+          streamId: Number(stream.streamId) || 0,
+          sender: String(stream.sender ?? ""),
+          recipient: String(stream.recipient ?? ""),
+          tokenSymbol: String(stream.tokenSymbol ?? "USDC"),
+          ratePerSecond: Number(stream.ratePerSecond) || 0,
+          depositedAmount: String(stream.depositedAmount ?? "0"),
+          withdrawnAmount: String(stream.withdrawnAmount ?? "0"),
+          startTime: Number(stream.startTime) || 0,
+          endTime: typeof stream.endTime === "number" ? stream.endTime : undefined,
+          isActive: stream.isActive === true,
+          isPaused: stream.isPaused === true,
+          status: String(stream.status ?? "unknown"),
+        };
+      });
 
-        // Map API response to our Stream type
-        const mappedStreams: Stream[] = streamList.map((s: Record<string, unknown>) => ({
-          id: s.id as string,
-          streamId: s.streamId as number,
-          sender: s.sender as string,
-          recipient: s.recipient as string,
-          tokenSymbol: s.tokenSymbol || "USDC",
-          ratePerSecond: Number(s.ratePerSecond) || 0,
-          depositedAmount: (s.depositedAmount as string) || "0",
-          withdrawnAmount: (s.withdrawnAmount as string) || "0",
-          startTime: s.startTime as number,
-          endTime: s.endTime as number | undefined,
-          isActive: s.isActive as boolean,
-          isPaused: s.isPaused as boolean,
-          status: (s.status as string) || "unknown",
-        }));
-
-        setStreams(mappedStreams);
-        setError(null);
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") return;
-        logger.error("Failed to fetch streams:", err);
-        setError(err instanceof Error ? err.message : "Failed to load streams");
-      } finally {
+      setStreams(mappedStreams);
+      setFreshness(parseFreshness(payload?.freshness));
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
+      logger.error("Failed to fetch streams:", err);
+      setError(err instanceof Error ? err.message : "Failed to load streams");
+    } finally {
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
         setLoading(false);
       }
-    })();
+    }
+  }, [publicKey]);
 
-    return () => controller.abort();
-  }, [isHydrated, session?.publicKey]);
+  useEffect(() => {
+    if (!isHydrated) return;
+    const timer = window.setTimeout(() => void loadStreams(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      activeRequest.current?.abort();
+    };
+  }, [isHydrated, loadStreams]);
 
   // Get unique tokens from streams
   const uniqueTokens = React.useMemo(() => {
@@ -137,6 +196,13 @@ export default function DashboardCalendarPage() {
           <div className="glass-card p-8 text-center">
             <CalendarIcon className="h-12 w-12 text-red-400 mx-auto mb-4" />
             <p className="text-red-400 mb-4">{error}</p>
+            <button
+              type="button"
+              className="mb-4 rounded-lg border border-white/10 px-3 py-2 text-sm"
+              onClick={() => void loadStreams()}
+            >
+              Retry refresh
+            </button>
             <Link href="/dashboard" className="text-accent hover:underline">
               ← Back to Dashboard
             </Link>
@@ -163,6 +229,14 @@ export default function DashboardCalendarPage() {
               Visualize your stream timelines and project net cashflow
             </p>
           </div>
+          <button
+            type="button"
+            className="rounded-lg border border-white/10 px-3 py-2 text-sm disabled:opacity-60"
+            onClick={() => void loadStreams()}
+            disabled={loading}
+          >
+            {loading ? "Refreshing…" : "Refresh data"}
+          </button>
         </div>
 
         {/* Filters */}
@@ -214,6 +288,10 @@ export default function DashboardCalendarPage() {
           days={projectionDays}
           onDaysChange={setProjectionDays}
           tokenFilter={selectedToken}
+          directionFilter={direction}
+          freshness={freshness}
+          refreshing={loading}
+          onRefresh={() => void loadStreams()}
         />
       </div>
     </main>

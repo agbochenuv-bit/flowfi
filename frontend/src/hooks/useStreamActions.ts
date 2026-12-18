@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { StreamAction, StreamActionKind } from '../types/stream';
 
 export type PreparedTransactionStatus =
@@ -13,6 +13,9 @@ export interface PreparedTransaction {
   payload: Record<string, unknown>;
   streamId: string;
   network: string;
+  networkPassphrase: string;
+  contractId: string;
+  simulationVersion: string;
   account: string;
   streamVersion: number;
   preparedAt: number;
@@ -25,6 +28,9 @@ export interface PrepareTransactionInput {
   payload: Record<string, unknown>;
   streamId: string;
   network: string;
+  networkPassphrase: string;
+  contractId: string;
+  simulationVersion: string;
   account: string;
   streamVersion: number;
   ttlMs?: number;
@@ -32,6 +38,9 @@ export interface PrepareTransactionInput {
 
 export interface RevalidationContext {
   network: string;
+  networkPassphrase: string;
+  contractId: string;
+  simulationVersion: string;
   account: string;
   streamVersion: number;
   now?: number;
@@ -45,6 +54,9 @@ export type RevalidationFailureReason =
   | 'expired'
   | 'stale-stream'
   | 'network-mismatch'
+  | 'network-passphrase-mismatch'
+  | 'contract-mismatch'
+  | 'simulation-changed'
   | 'account-mismatch'
   | 'already-submitted';
 
@@ -87,6 +99,30 @@ export function revalidatePreparedTransaction(
     };
   }
 
+  if (transaction.networkPassphrase !== context.networkPassphrase) {
+    return {
+      ok: false,
+      reason: 'network-passphrase-mismatch',
+      message: 'Network passphrase changed since this transaction was prepared.',
+    };
+  }
+
+  if (transaction.contractId !== context.contractId) {
+    return {
+      ok: false,
+      reason: 'contract-mismatch',
+      message: 'Active contract changed since this transaction was prepared.',
+    };
+  }
+
+  if (transaction.simulationVersion !== context.simulationVersion) {
+    return {
+      ok: false,
+      reason: 'simulation-changed',
+      message: 'Transaction simulation changed. Review a fresh simulation before continuing.',
+    };
+  }
+
   if (transaction.account !== context.account) {
     return {
       ok: false,
@@ -111,6 +147,9 @@ export function revalidatePreparedTransaction(
 
 export interface UseStreamActionsOptions {
   network: string;
+  networkPassphrase: string;
+  contractId: string;
+  simulationVersion: string;
   account: string | null;
   streamVersion: number;
   submit: (action: StreamAction) => Promise<void>;
@@ -119,6 +158,9 @@ export interface UseStreamActionsOptions {
 
 export function useStreamActions({
   network,
+  networkPassphrase,
+  contractId,
+  simulationVersion,
   account,
   streamVersion,
   submit,
@@ -127,20 +169,75 @@ export function useStreamActions({
   const [prepared, setPrepared] = useState<PreparedTransaction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
+  const submissionGenerationRef = useRef(0);
+  const contextRef = useRef({
+    network,
+    networkPassphrase,
+    contractId,
+    simulationVersion,
+    account: account ?? '',
+    streamVersion,
+  });
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Discard prepared payloads when the account or network changes.
+  useLayoutEffect(() => {
+    contextRef.current = {
+      network,
+      networkPassphrase,
+      contractId,
+      simulationVersion,
+      account: account ?? '',
+      streamVersion,
+    };
+  }, [network, networkPassphrase, contractId, simulationVersion, account, streamVersion]);
+
+  // Discard prepared payloads whenever any input that authorized simulation changes.
   useEffect(() => {
+    submissionGenerationRef.current += 1;
     setPrepared((current) => {
       if (!current) return current;
-      if (current.account !== (account ?? '') || current.network !== network) {
+      const currentContext = contextRef.current;
+      if (
+        current.account !== currentContext.account ||
+        current.network !== currentContext.network ||
+        current.networkPassphrase !== currentContext.networkPassphrase ||
+        current.contractId !== currentContext.contractId ||
+        current.simulationVersion !== currentContext.simulationVersion ||
+        current.streamVersion !== currentContext.streamVersion
+      ) {
         return null;
       }
       return current;
     });
-  }, [account, network]);
+  }, [account, network, networkPassphrase, contractId, simulationVersion, streamVersion]);
+
+  useEffect(
+    () => () => {
+      submissionGenerationRef.current += 1;
+    },
+    [],
+  );
 
   const prepare = useCallback(
     (input: PrepareTransactionInput): PreparedTransaction => {
+      const currentContext = contextRef.current;
+      if (
+        !input.network.trim() ||
+        !input.networkPassphrase.trim() ||
+        !input.contractId.trim() ||
+        !input.simulationVersion.trim() ||
+        !input.account.trim() ||
+        input.network !== currentContext.network ||
+        input.networkPassphrase !== currentContext.networkPassphrase ||
+        input.contractId !== currentContext.contractId ||
+        input.simulationVersion !== currentContext.simulationVersion ||
+        input.account !== currentContext.account ||
+        input.streamVersion !== currentContext.streamVersion
+      ) {
+        throw new Error('Transaction context changed. Run a fresh simulation before preparing.');
+      }
+
+      submissionGenerationRef.current += 1;
       const preparedAt = Date.now();
       const transaction: PreparedTransaction = {
         id: nextPreparedId(),
@@ -148,6 +245,9 @@ export function useStreamActions({
         payload: input.payload,
         streamId: input.streamId,
         network: input.network,
+        networkPassphrase: input.networkPassphrase,
+        contractId: input.contractId,
+        simulationVersion: input.simulationVersion,
         account: input.account,
         streamVersion: input.streamVersion,
         preparedAt,
@@ -162,6 +262,7 @@ export function useStreamActions({
   );
 
   const discard = useCallback(() => {
+    submissionGenerationRef.current += 1;
     setPrepared(null);
     setError(null);
   }, []);
@@ -176,11 +277,8 @@ export function useStreamActions({
       return;
     }
 
-    const result = revalidatePreparedTransaction(prepared, {
-      network,
-      account: account ?? '',
-      streamVersion,
-    });
+    const submissionGeneration = ++submissionGenerationRef.current;
+    const result = revalidatePreparedTransaction(prepared, contextRef.current);
 
     if (!result.ok) {
       setError(result.message);
@@ -193,32 +291,47 @@ export function useStreamActions({
     }
 
     submittingRef.current = true;
+    setIsSubmitting(true);
     setError(null);
     setPrepared(result.transaction);
 
     try {
       await sign(result.transaction);
+      if (submissionGeneration !== submissionGenerationRef.current) return;
+
+      const postApproval = revalidatePreparedTransaction(
+        result.transaction,
+        contextRef.current,
+      );
+      if (!postApproval.ok) {
+        setError(postApproval.message);
+        setPrepared((current) =>
+          current?.id === result.transaction.id ? null : current,
+        );
+        return;
+      }
+
       await submit({
-        kind: result.transaction.kind,
-        payload: result.transaction.payload,
-        streamId: result.transaction.streamId,
+        kind: postApproval.transaction.kind,
+        payload: postApproval.transaction.payload,
+        streamId: postApproval.transaction.streamId,
       } as StreamAction);
       setPrepared((current) =>
-        current && current.id === result.transaction.id
+        current &&
+        current.id === result.transaction.id &&
+        submissionGeneration === submissionGenerationRef.current
           ? { ...current, status: 'submitted' }
           : current,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Submission failed.');
+      if (submissionGeneration === submissionGenerationRef.current) {
+        setError(err instanceof Error ? err.message : 'Submission failed.');
+      }
     } finally {
       submittingRef.current = false;
+      setIsSubmitting(false);
     }
-  }, [prepared, network, account, streamVersion, sign, submit]);
-
-  const isSubmitting = useMemo(
-    () => prepared?.status === 'revalidated' && submittingRef.current,
-    [prepared],
-  );
+  }, [prepared, sign, submit]);
 
   return {
     prepared,

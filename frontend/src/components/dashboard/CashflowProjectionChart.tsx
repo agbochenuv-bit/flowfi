@@ -7,22 +7,41 @@ import {
   projectCashflow,
   type ProjectionStream,
 } from "@/utils/cashflowCalculations";
+import { DataFreshnessNotice } from "@/components/dashboard/DataFreshnessNotice";
+import { downloadCSV } from "@/utils/csvExport";
+import type { FinancialDataFreshness } from "@/lib/financial-freshness";
 
 const horizons = [7, 30, 90, 180, 365] as const;
 export function CashflowProjectionChart({
   streams,
+  freshness,
+  refreshing = false,
+  onRefresh,
 }: {
   streams: ProjectionStream[];
+  freshness?: FinancialDataFreshness | null;
+  refreshing?: boolean;
+  onRefresh?: () => void;
 }) {
   const [horizon, setHorizon] = useState<number>(30);
-  const [currency, setCurrency] = useState<"token" | "fiat">("token");
   const [hovered, setHovered] = useState<number | null>(null);
+  const [sortDescending, setSortDescending] = useState(false);
   const points = useMemo(
     () => projectCashflow(streams, horizon),
     [streams, horizon],
   );
   const runway = useMemo(() => estimateRunwayDate(streams), [streams]);
   const cliffs = useMemo(() => getCliffDates(streams), [streams]);
+  const tokenSymbols = useMemo(
+    () => Array.from(new Set(streams.map((stream) => stream.token))),
+    [streams],
+  );
+  const unitLabel =
+    tokenSymbols.length === 1 ? tokenSymbols[0] : "asset units (not converted)";
+  const sortedPoints = useMemo(
+    () => (sortDescending ? [...points].reverse() : points),
+    [points, sortDescending],
+  );
   const max = Math.max(
     1,
     ...points.map((point) => Math.max(point.projected, point.actual)),
@@ -54,18 +73,12 @@ export function CashflowProjectionChart({
               {value === 365 ? "1Y" : `${value}D`}
             </button>
           ))}
-          <button
-            onClick={() => setCurrency(currency === "token" ? "fiat" : "token")}
-            className="ml-2 rounded border border-white/10 px-2 py-1 text-xs"
-          >
-            {currency === "token" ? "Token" : "USD"}
-          </button>
         </div>
       </div>
       <div className="relative mt-6 h-64 rounded-xl bg-slate-950/40 p-4">
         <svg
           role="img"
-          aria-label="Projected balance over time"
+          aria-label={`Projected balance over ${horizon} days, in ${unitLabel}`}
           viewBox="0 0 100 100"
           preserveAspectRatio="none"
           className="h-full w-full"
@@ -111,10 +124,9 @@ export function CashflowProjectionChart({
           <div className="absolute right-4 top-4 rounded bg-slate-900/90 px-3 py-2 text-xs text-slate-200">
             {points[hovered].date.toLocaleDateString()}
             <br />
-            Rate: {points[hovered].dailyRate.toFixed(4)}
+            Daily net: {points[hovered].dailyRate.toFixed(7)} {unitLabel}/day
             <br />
-            Balance: {points[hovered].balance.toFixed(4)}{" "}
-            {currency === "token" ? "tokens" : "USD"}
+            Balance: {points[hovered].balance.toFixed(7)} {unitLabel}
           </div>
         )}
       </div>
@@ -138,11 +150,97 @@ export function CashflowProjectionChart({
           onChange={(event) => setHovered(Number(event.target.value))}
           aria-valuetext={
             points[hovered ?? 0]
-              ? `${points[hovered ?? 0]!.date.toLocaleDateString()}, balance ${points[hovered ?? 0]!.balance.toFixed(4)} ${currency}, daily rate ${points[hovered ?? 0]!.dailyRate.toFixed(4)}`
+              ? `${points[hovered ?? 0]!.date.toLocaleDateString()}, balance ${points[hovered ?? 0]!.balance.toFixed(7)} ${unitLabel}, daily net ${points[hovered ?? 0]!.dailyRate.toFixed(7)} ${unitLabel} per day`
               : "No projection"
           }
         />
       </label>
+
+      <DataFreshnessNotice
+        freshness={freshness}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+      />
+
+      <details className="mt-4 rounded-xl border border-white/10 bg-slate-950/30 p-4">
+        <summary className="cursor-pointer font-medium">
+          View accessible projection data table
+        </summary>
+        <p className="mt-2 text-xs text-slate-400">
+          {horizon}-day horizon · values in {unitLabel}. Balance and projected values are
+          estimates based on indexed stream data.
+        </p>
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <caption className="sr-only">
+              Daily actual and projected balance, remaining balance, and net daily rate
+              for a {horizon}-day horizon in {unitLabel}
+            </caption>
+            <thead>
+              <tr className="border-b border-white/10 text-xs uppercase text-slate-400">
+                <th scope="col" aria-sort={sortDescending ? "descending" : "ascending"}>
+                  <button
+                    type="button"
+                    className="py-2 pr-4 text-left"
+                    onClick={() => setSortDescending((value) => !value)}
+                  >
+                    Date {sortDescending ? "↓" : "↑"}
+                  </button>
+                </th>
+                <th scope="col" className="px-3 py-2">Actual ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Projected ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Balance ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Daily net ({unitLabel}/day)</th>
+                <th scope="col" className="px-3 py-2">Source observation</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sortedPoints.map((point) => (
+                <tr key={point.date.toISOString()} className="border-b border-white/5">
+                  <th scope="row" className="whitespace-nowrap py-2 pr-4 font-medium">
+                    {point.date.toLocaleDateString()}
+                  </th>
+                  <td className="px-3 py-2 tabular-nums">{point.actual.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{point.projected.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{point.balance.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{point.dailyRate.toFixed(7)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-slate-400">
+                    {freshness?.indexedAt
+                      ? new Date(freshness.indexedAt).toLocaleString()
+                      : "Unknown"}
+                    {freshness?.freshness ? ` · ${freshness.freshness}` : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <button
+          type="button"
+          className="mt-3 rounded border border-white/15 px-3 py-1.5 text-sm hover:bg-white/5"
+          onClick={() =>
+            downloadCSV(
+              sortedPoints.map((point) => ({
+                "Date (ISO)": point.date.toISOString(),
+                [`Actual (${unitLabel})`]: point.actual,
+                [`Projected (${unitLabel})`]: point.projected,
+                [`Balance (${unitLabel})`]: point.balance,
+                [`Daily net (${unitLabel}/day)`]: point.dailyRate,
+                "Unit": unitLabel,
+                "Horizon (days)": horizon,
+                "Source": freshness?.source ?? "unknown",
+                "Freshness": freshness?.freshness ?? "unknown",
+                "Finality": freshness?.finality ?? "unknown",
+                "Observed at (ISO)": freshness?.indexedAt ?? "",
+                "Verified checkpoint ledger": freshness?.verifiedCheckpointLedger ?? "",
+              })),
+              `cashflow-projection-${horizon}-days.csv`,
+            )
+          }
+        >
+          Export displayed data as CSV
+        </button>
+      </details>
     </section>
   );
 }

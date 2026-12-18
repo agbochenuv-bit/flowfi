@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { AlertTriangle } from "lucide-react";
 import type { StreamFormData, StreamFormErrors } from "@/lib/stream-validation";
 
@@ -42,6 +42,22 @@ export interface RecurringPreview {
   networkMismatch: boolean;
   /** True when a scheduled run was missed (nextRunAt is in the past). */
   missedRun: boolean;
+  /** Contract/network execution policy used by this preview. */
+  schedulePolicy: {
+    missedRunBehavior: "skip" | "defer" | "catch_up";
+    maxCatchUpRuns: number;
+    supported: boolean;
+    unsupportedReason?: string;
+  };
+  /** Selected execution target used to check policy support. */
+  network?: string;
+  contractId?: string;
+  /** Exact per-occurrence amounts and intended handling shown before signing. */
+  runBreakdown: Array<{
+    scheduledAt: string;
+    amount: string;
+    handling: "scheduled" | "deferred" | "catch_up" | "skipped";
+  }>;
 }
 
 interface ScheduleStepProps {
@@ -54,6 +70,8 @@ interface ScheduleStepProps {
   recurringPreview?: RecurringPreview;
   /** Called when recurring configuration changes. */
   onRecurringUpdate?: (data: Partial<RecurringScheduleConfig>) => void;
+  /** Lets the owning wizard disable confirmation for an invalid preview. */
+  onSubmissionBlockedChange?: (blocked: boolean) => void;
 }
 
 const MAX_MEMO_BYTES = 28;
@@ -65,8 +83,7 @@ const CADENCE_LABELS: Record<RecurringScheduleConfig["cadence"], string> = {
 };
 
 function formatAmount(value: string): string {
-  const n = Number(value);
-  return Number.isFinite(n) ? n.toLocaleString() : value;
+  return value;
 }
 
 function formatTimestamp(iso: string | null): string {
@@ -82,6 +99,7 @@ export function ScheduleStep({
   recurring,
   recurringPreview,
   onRecurringUpdate,
+  onSubmissionBlockedChange,
 }: ScheduleStepProps) {
   const memo = formData.memo || "";
   // UTF-8 byte length, derived during render rather than stored in state.
@@ -96,15 +114,40 @@ export function ScheduleStep({
   const recurringEnabled = Boolean(recurring?.enabled);
   const occurrences = recurring?.occurrences ?? 1;
   const occurrencesInvalid = recurringEnabled && (!Number.isInteger(occurrences) || occurrences < 1);
+  const invalidCatchUpLimit = Boolean(
+    recurringPreview &&
+      (!Number.isInteger(recurringPreview.schedulePolicy.maxCatchUpRuns) ||
+        recurringPreview.schedulePolicy.maxCatchUpRuns < 0),
+  );
 
-  // Confirmation must be blocked when the preview reports a shortfall or a
-  // wallet/network mismatch. The parent reads this via the disabled state of
-  // its confirm control; we also surface it inline below.
+  // The owner uses this callback to disable its confirmation control.
   const blockedByPreview = Boolean(
     recurringEnabled &&
       recurringPreview &&
-      (recurringPreview.insufficientFunds || recurringPreview.networkMismatch),
+      (recurringPreview.insufficientFunds ||
+        recurringPreview.networkMismatch ||
+        !recurringPreview.schedulePolicy.supported ||
+        invalidCatchUpLimit),
   );
+  const policyLabel = recurringPreview?.schedulePolicy.missedRunBehavior.replace("_", " ");
+
+  useEffect(() => {
+    onSubmissionBlockedChange?.(
+      recurringEnabled &&
+        (occurrencesInvalid ||
+          !recurringPreview ||
+          recurringPreview.insufficientFunds ||
+          recurringPreview.networkMismatch ||
+          !recurringPreview.schedulePolicy.supported ||
+          invalidCatchUpLimit),
+    );
+  }, [
+    recurringEnabled,
+    occurrencesInvalid,
+    recurringPreview,
+    onSubmissionBlockedChange,
+    invalidCatchUpLimit,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -218,13 +261,62 @@ export function ScheduleStep({
                   <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-sm">
                     <dt className="text-slate-400">Next run</dt>
                     <dd className="font-mono">{formatTimestamp(recurringPreview.nextRunAt)}</dd>
-                    <dt className="text-slate-400">Funding required</dt>
+                    <dt className="text-slate-400">Maximum funded obligation</dt>
                     <dd className="font-mono">
                       {formatAmount(recurringPreview.totalFundingRequired)}
                     </dd>
                     <dt className="text-slate-400">Available balance</dt>
                     <dd className="font-mono">{formatAmount(recurringPreview.availableBalance)}</dd>
+                    <dt className="text-slate-400">Missed-run policy</dt>
+                    <dd className="capitalize">{policyLabel}</dd>
+                    <dt className="text-slate-400">Maximum catch-up</dt>
+                    <dd>{recurringPreview.schedulePolicy.maxCatchUpRuns} runs</dd>
+                    {recurringPreview.network && (
+                      <>
+                        <dt className="text-slate-400">Execution network</dt>
+                        <dd>{recurringPreview.network}</dd>
+                      </>
+                    )}
+                    {recurringPreview.contractId && (
+                      <>
+                        <dt className="text-slate-400">Execution contract</dt>
+                        <dd className="break-all font-mono">{recurringPreview.contractId}</dd>
+                      </>
+                    )}
                   </dl>
+
+                  {recurringPreview.runBreakdown.length > 0 && (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <caption className="sr-only">
+                          Scheduled occurrence amounts and missed-run handling
+                        </caption>
+                        <thead>
+                          <tr className="border-b border-white/10 text-slate-400">
+                            <th scope="col" className="py-2 pr-3">Scheduled run</th>
+                            <th scope="col" className="px-3 py-2">Amount</th>
+                            <th scope="col" className="px-3 py-2">Handling</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {recurringPreview.runBreakdown.map((run, index) => (
+                            <tr key={`${run.scheduledAt}-${index}`} className="border-b border-white/5">
+                              <th scope="row" className="py-2 pr-3 font-normal">
+                                {formatTimestamp(run.scheduledAt)}
+                                {Number.isNaN(new Date(run.scheduledAt).getTime())
+                                  ? null
+                                  : ` (${new Date(run.scheduledAt).toISOString()})`}
+                              </th>
+                              <td className="px-3 py-2 font-mono">{formatAmount(run.amount)}</td>
+                              <td className="px-3 py-2 capitalize">
+                                {run.handling.replace("_", " ")}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
 
                   {recurringPreview.missedRun && (
                     <div className="flex items-start gap-2 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30">
@@ -232,11 +324,41 @@ export function ScheduleStep({
                       <div>
                         <p className="text-yellow-400 text-sm font-semibold">Missed run detected</p>
                         <p className="text-yellow-400/80 text-xs mt-1">
-                          The next scheduled run is in the past. Adjust the first run or cadence
-                          before confirming.
+                          A scheduled run is already due. The preview above shows how the selected
+                          policy will handle missed runs.
                         </p>
                       </div>
                     </div>
+                  )}
+
+                  {recurringPreview.schedulePolicy.maxCatchUpRuns === 0 &&
+                    recurringPreview.schedulePolicy.missedRunBehavior === "catch_up" && (
+                      <p className="text-amber-300 text-xs" role="status">
+                        Catch-up is selected with a zero-run limit; missed runs will not be
+                        executed.
+                      </p>
+                    )}
+
+                  {!recurringPreview.schedulePolicy.supported && (
+                    <div className="flex items-start gap-2 p-3 rounded-lg bg-red-500/10 border border-red-500/30" role="alert">
+                      <AlertTriangle className="h-4 w-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-red-400 text-sm font-semibold">
+                          Schedule policy is not supported
+                        </p>
+                        <p className="text-red-400/80 text-xs mt-1">
+                          {recurringPreview.schedulePolicy.unsupportedReason ??
+                            "This network or contract cannot execute the selected missed-run policy."}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {invalidCatchUpLimit && (
+                    <p className="text-red-400 text-xs" role="alert">
+                      The catch-up limit from the selected contract is invalid; confirmation is
+                      disabled until the preview is refreshed.
+                    </p>
                   )}
 
                   {recurringPreview.insufficientFunds && (
@@ -272,12 +394,15 @@ export function ScheduleStep({
                   )}
                 </div>
               )}
+              {!recurringPreview && (
+                <p className="text-amber-300 text-xs" role="status">
+                  A current schedule preview is required before confirmation.
+                </p>
+              )}
             </div>
           )}
         </div>
       )}
-=======
-
       <div className="space-y-4">
         <div>
           <label htmlFor="duration" className="block text-sm font-medium mb-2">

@@ -1,7 +1,10 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { TrendingUp, TrendingDown, Minus } from "lucide-react";
+import { DataFreshnessNotice } from "@/components/dashboard/DataFreshnessNotice";
+import { downloadCSV } from "@/utils/csvExport";
+import type { FinancialDataFreshness } from "@/lib/financial-freshness";
 
 interface Stream {
   id: string;
@@ -25,6 +28,10 @@ interface CashflowChartProps {
   days?: 7 | 30 | 90;
   onDaysChange?: (days: 7 | 30 | 90) => void;
   tokenFilter?: string;
+  directionFilter?: "all" | "incoming" | "outgoing";
+  freshness?: FinancialDataFreshness | null;
+  refreshing?: boolean;
+  onRefresh?: () => void;
 }
 
 interface DailyFlow {
@@ -41,7 +48,13 @@ export function CashflowChart({
   days = 30,
   onDaysChange,
   tokenFilter = "all",
+  directionFilter = "all",
+  freshness,
+  refreshing = false,
+  onRefresh,
 }: CashflowChartProps) {
+  const [sortDescending, setSortDescending] = useState(false);
+
   // Calculate daily flows
   const dailyFlows = useMemo(() => {
     const flows: DailyFlow[] = [];
@@ -63,12 +76,19 @@ export function CashflowChart({
 
         const streamStart = new Date(stream.startTime * 1000);
         const streamEnd = stream.endTime ? new Date(stream.endTime * 1000) : null;
+        const isOutgoing = stream.sender === userPublicKey;
+        if (
+          (directionFilter === "incoming" && isOutgoing) ||
+          (directionFilter === "outgoing" && !isOutgoing)
+        ) {
+          return;
+        }
 
         // Check if stream is active on this date
         if (streamStart <= date && (!streamEnd || streamEnd >= date)) {
           const dailyAmount = stream.ratePerSecond * 86400;
 
-          if (stream.sender === userPublicKey) {
+          if (isOutgoing) {
             outgoing += dailyAmount;
           } else {
             incoming += dailyAmount;
@@ -93,7 +113,7 @@ export function CashflowChart({
     });
 
     return flows;
-  }, [streams, days, userPublicKey, tokenFilter]);
+  }, [streams, days, userPublicKey, tokenFilter, directionFilter]);
 
   // Calculate summary statistics
   const summary = useMemo(() => {
@@ -141,6 +161,43 @@ export function CashflowChart({
     return `M ${points.join(" L ")}`;
   }, [dailyFlows, minCumulative, maxCumulative]);
 
+  const sortedFlows = useMemo(
+    () => (sortDescending ? [...dailyFlows].reverse() : dailyFlows),
+    [dailyFlows, sortDescending],
+  );
+  const assetSymbols = useMemo(
+    () => Array.from(new Set(streams.map((stream) => stream.tokenSymbol))),
+    [streams],
+  );
+  const unitLabel =
+    tokenFilter !== "all"
+      ? tokenFilter
+      : assetSymbols.length === 1
+        ? assetSymbols[0]
+        : "asset units (not converted)";
+
+  const exportTable = () => {
+    downloadCSV(
+      sortedFlows.map((flow) => ({
+        "Date (ISO)": flow.date.toISOString(),
+        [`Incoming (${unitLabel}/day)`]: flow.incoming,
+        [`Outgoing (${unitLabel}/day)`]: flow.outgoing,
+        [`Net flow (${unitLabel}/day)`]: flow.net,
+        [`Cumulative net flow (${unitLabel})`]: flow.cumulativeNet,
+        "Unit": unitLabel,
+        "Asset filter": tokenFilter,
+        "Direction filter": directionFilter,
+        "Horizon (days)": days,
+        "Source": freshness?.source ?? "unknown",
+        "Freshness": freshness?.freshness ?? "unknown",
+        "Finality": freshness?.finality ?? "unknown",
+        "Observed at (ISO)": freshness?.indexedAt ?? "",
+        "Verified checkpoint ledger": freshness?.verifiedCheckpointLedger ?? "",
+      })),
+      `cashflow-${tokenFilter}-${days}-days.csv`,
+    );
+  };
+
   // Generate SVG area for cumulative line
   const cumulativeArea = useMemo(() => {
     if (dailyFlows.length === 0) return "";
@@ -161,7 +218,7 @@ export function CashflowChart({
         <div>
           <h3 className="text-lg font-semibold">Cashflow Projection</h3>
           <p className="text-sm text-slate-400 mt-1">
-            Net flow over the next {days} days
+            Net flow over the next {days} days · {unitLabel}
           </p>
         </div>
         <div className="flex gap-2">
@@ -187,19 +244,19 @@ export function CashflowChart({
         <div className="rounded-xl bg-slate-800/50 p-4">
           <p className="text-xs text-slate-400 mb-1">Total Incoming</p>
           <p className="text-lg font-bold text-green-400">
-            ${summary.totalIncoming.toFixed(2)}
+            {summary.totalIncoming.toFixed(2)} {unitLabel}
           </p>
         </div>
         <div className="rounded-xl bg-slate-800/50 p-4">
           <p className="text-xs text-slate-400 mb-1">Total Outgoing</p>
           <p className="text-lg font-bold text-red-400">
-            ${summary.totalOutgoing.toFixed(2)}
+            {summary.totalOutgoing.toFixed(2)} {unitLabel}
           </p>
         </div>
         <div className="rounded-xl bg-slate-800/50 p-4">
           <p className="text-xs text-slate-400 mb-1">Net Flow</p>
           <p className={`text-lg font-bold ${summary.isPositive ? "text-green-400" : "text-red-400"}`}>
-            {summary.isPositive ? "+" : ""}${summary.totalNet.toFixed(2)}
+            {summary.isPositive ? "+" : ""}{summary.totalNet.toFixed(2)} {unitLabel}
           </p>
         </div>
         <div className="rounded-xl bg-slate-800/50 p-4">
@@ -213,7 +270,7 @@ export function CashflowChart({
               <Minus className="h-4 w-4 text-slate-400" />
             )}
             <p className={`text-lg font-bold ${summary.isPositive ? "text-green-400" : "text-red-400"}`}>
-              ${Math.abs(summary.netFlowPerDay).toFixed(2)}/day
+              {Math.abs(summary.netFlowPerDay).toFixed(2)} {unitLabel}/day
             </p>
           </div>
         </div>
@@ -223,9 +280,9 @@ export function CashflowChart({
       <div className="relative h-64 bg-slate-900/30 rounded-xl p-4">
         {/* Y-axis labels */}
         <div className="absolute left-4 top-4 bottom-4 flex flex-col justify-between text-xs text-slate-500">
-          <span>${maxCumulative.toFixed(0)}</span>
-          <span>${((maxCumulative + minCumulative) / 2).toFixed(0)}</span>
-          <span>${minCumulative.toFixed(0)}</span>
+          <span>{maxCumulative.toFixed(0)} {unitLabel}</span>
+          <span>{((maxCumulative + minCumulative) / 2).toFixed(0)} {unitLabel}</span>
+          <span>{minCumulative.toFixed(0)} {unitLabel}</span>
         </div>
 
         {/* Chart area */}
@@ -248,7 +305,7 @@ export function CashflowChart({
           {/* SVG Chart */}
           <svg
             role="img"
-            aria-label={`Cumulative net cashflow over ${days} days: ${summary.totalNet.toFixed(2)}`}
+            aria-label={`Cumulative net cashflow over ${days} days: ${summary.totalNet.toFixed(2)} ${unitLabel}`}
             className="absolute inset-0 w-full h-full"
             viewBox="0 0 100 100"
             preserveAspectRatio="none"
@@ -300,10 +357,78 @@ export function CashflowChart({
         <div className="flex items-center justify-between">
           <span className="text-sm text-slate-400">Net Flow</span>
           <span className={`text-lg font-bold ${summary.isPositive ? "text-green-400" : "text-red-400"}`}>
-            {summary.isPositive ? "+" : ""}${summary.netFlowPerDay.toFixed(2)} / day
+            {summary.isPositive ? "+" : ""}{summary.netFlowPerDay.toFixed(2)} {unitLabel} / day
           </span>
         </div>
       </div>
+
+      <DataFreshnessNotice
+        freshness={freshness}
+        refreshing={refreshing}
+        onRefresh={onRefresh}
+      />
+
+      <details className="mt-4 rounded-xl border border-slate-700/70 bg-slate-900/30 p-4">
+        <summary className="cursor-pointer font-medium">
+          View accessible cashflow data table
+        </summary>
+        <p className="mt-2 text-xs text-slate-400">
+          {days}-day projection · asset filter: {tokenFilter} · direction filter: {directionFilter} · values in {unitLabel}.
+          Cumulative net flow is the plotted series.
+        </p>
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <caption className="sr-only">
+              Daily incoming, outgoing, net, and cumulative net cashflow for the selected
+              {` ${days}-day horizon, ${tokenFilter} asset filter, and ${directionFilter} direction filter`}
+            </caption>
+            <thead>
+              <tr className="border-b border-slate-700 text-xs uppercase text-slate-400">
+                <th scope="col" aria-sort={sortDescending ? "descending" : "ascending"}>
+                  <button
+                    type="button"
+                    className="py-2 pr-4 text-left"
+                    onClick={() => setSortDescending((value) => !value)}
+                  >
+                    Date {sortDescending ? "↓" : "↑"}
+                  </button>
+                </th>
+                <th scope="col" className="px-3 py-2">Incoming ({unitLabel}/day)</th>
+                <th scope="col" className="px-3 py-2">Outgoing ({unitLabel}/day)</th>
+                <th scope="col" className="px-3 py-2">Net ({unitLabel}/day)</th>
+                <th scope="col" className="px-3 py-2">Cumulative net ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Source observation</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sortedFlows.map((flow) => (
+                <tr key={flow.date.toISOString()} className="border-b border-slate-800">
+                  <th scope="row" className="whitespace-nowrap py-2 pr-4 font-medium">
+                    {flow.date.toLocaleDateString()}
+                  </th>
+                  <td className="px-3 py-2 tabular-nums">{flow.incoming.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{flow.outgoing.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{flow.net.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{flow.cumulativeNet.toFixed(7)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-slate-400">
+                    {freshness?.indexedAt
+                      ? new Date(freshness.indexedAt).toLocaleString()
+                      : "Unknown"}
+                    {freshness?.freshness ? ` · ${freshness.freshness}` : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <button
+          type="button"
+          className="mt-3 rounded border border-white/15 px-3 py-1.5 text-sm hover:bg-white/5"
+          onClick={exportTable}
+        >
+          Export displayed data as CSV
+        </button>
+      </details>
     </div>
   );
 }

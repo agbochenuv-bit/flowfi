@@ -9,6 +9,12 @@ export interface TransactionContext {
   account: string;
   /** Active chain/network identifier, e.g. "mainnet" or a chain id. */
   network: string;
+  /** Exact Stellar network passphrase used when the transaction was simulated. */
+  networkPassphrase: string;
+  /** Contract address used by the simulation. */
+  contractId: string;
+  /** Version/fingerprint of the latest simulation result. */
+  simulationVersion: string;
   /** Opaque fingerprint of the stream state the payload was prepared against. */
   streamState: string;
 }
@@ -33,8 +39,12 @@ export interface PreparedTransaction<T = unknown> {
 
 export type RevalidationFailure =
   | 'expired'
+  | 'invalid-context'
   | 'stale-stream-state'
   | 'network-mismatch'
+  | 'network-passphrase-mismatch'
+  | 'contract-mismatch'
+  | 'simulation-changed'
   | 'account-changed'
   | 'already-submitted';
 
@@ -69,6 +79,17 @@ export function prepareTransaction<T>(
   context: TransactionContext,
   options: PrepareOptions = {},
 ): PreparedTransaction<T> {
+  if (
+    !context.account.trim() ||
+    !context.network.trim() ||
+    !context.networkPassphrase.trim() ||
+    !context.contractId.trim() ||
+    !context.simulationVersion.trim() ||
+    !context.streamState.trim()
+  ) {
+    throw new Error('Transaction preparation requires a complete simulation context.');
+  }
+
   const now = options.now ?? Date.now;
   const generateId = options.generateId ?? defaultGenerateId;
   const ttlMs = options.ttlMs ?? DEFAULT_PREPARED_TTL_MS;
@@ -94,6 +115,21 @@ export function revalidateTransaction<T>(
   current: TransactionContext,
   now: () => number = Date.now,
 ): RevalidationResult<T> {
+  if (
+    !current.account.trim() ||
+    !current.network.trim() ||
+    !current.networkPassphrase.trim() ||
+    !current.contractId.trim() ||
+    !current.simulationVersion.trim() ||
+    !current.streamState.trim()
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid-context',
+      message: 'A complete current simulation context is required before signing.',
+    };
+  }
+
   if (transaction.status === 'submitted') {
     return {
       ok: false,
@@ -132,6 +168,30 @@ export function revalidateTransaction<T>(
       ok: false,
       reason: 'network-mismatch',
       message: 'Active network changed since the transaction was prepared.',
+    };
+  }
+
+  if (current.networkPassphrase !== transaction.context.networkPassphrase) {
+    return {
+      ok: false,
+      reason: 'network-passphrase-mismatch',
+      message: 'Network passphrase changed since the transaction was prepared.',
+    };
+  }
+
+  if (current.contractId !== transaction.context.contractId) {
+    return {
+      ok: false,
+      reason: 'contract-mismatch',
+      message: 'Active contract changed since the transaction was prepared.',
+    };
+  }
+
+  if (current.simulationVersion !== transaction.context.simulationVersion) {
+    return {
+      ok: false,
+      reason: 'simulation-changed',
+      message: 'Transaction simulation changed; prepare and review a fresh simulation.',
     };
   }
 
