@@ -2,6 +2,7 @@ import { renderHook, act } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import React from "react";
+import { NetworkProvider } from "@/context/NetworkContext";
 import {
   useIncomingStreams,
   useWithdrawIncomingStream,
@@ -37,16 +38,29 @@ describe("useIncomingStreams hooks", () => {
   });
 
   const wrapper = ({ children }: { children: React.ReactNode }) => (
-    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    <NetworkProvider>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </NetworkProvider>
   );
 
   describe("incomingStreamsQueryKey", () => {
     it("returns correct shape", () => {
-      expect(incomingStreamsQueryKey("pubkey")).toEqual([
+      expect(incomingStreamsQueryKey("pubkey", "testnet")).toEqual([
         "incoming-streams",
+        "testnet",
         "pubkey",
       ]);
-      expect(incomingStreamsQueryKey(null)).toEqual(["incoming-streams", null]);
+      expect(incomingStreamsQueryKey(null, "testnet")).toEqual([
+        "incoming-streams",
+        "testnet",
+        null,
+      ]);
+    });
+
+    it("keeps the same wallet's streams separate across networks", () => {
+      expect(incomingStreamsQueryKey("pubkey", "testnet")).not.toEqual(
+        incomingStreamsQueryKey("pubkey", "mainnet"),
+      );
     });
   });
 

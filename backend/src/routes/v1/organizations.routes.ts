@@ -7,14 +7,18 @@ import {
   requireOrganizationMembership,
   requireOrganizationAction,
   OrganizationRole,
+  ORGANIZATION_ROLES,
+  ORG_ROLE_ACTION_MATRIX,
   type OrganizationAction,
 } from '../../middleware/organization.js';
 import {
   createOrganization,
+  getCurrentOrganizationWorkspace,
   listMembers,
   inviteMember,
   acceptInvitation,
   removeMember,
+  changeMemberRole,
   getTreasurySummary,
 } from '../../services/organization.service.js';
 import { organizationRepository } from '../../repositories/organization.repository.js';
@@ -36,6 +40,81 @@ const router = Router();
 
 // All organization routes require an authenticated wallet.
 router.use(requireAuth);
+
+/**
+ * @openapi
+ * /organizations/current:
+ *   get:
+ *     tags: [Organizations]
+ *     summary: Get the authenticated wallet's organization workspace
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: header
+ *         name: X-Stellar-Network
+ *         required: false
+ *         schema: { type: string, enum: [testnet, mainnet] }
+ *       - in: query
+ *         name: network
+ *         schema: { type: string, enum: [testnet, mainnet] }
+ *         description: Falls back to the server-configured network when omitted
+ *     responses:
+ *       200:
+ *         description: Workspace, members, and invitations for the first organization on this network
+ *       401:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       404:
+ *         description: No organization workspace found for this wallet
+ */
+router.get('/current', async (req: Request, res: Response) => {
+  const wallet = getAuthenticatedWallet(req);
+  if (!wallet) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+
+  try {
+    const workspace = await getCurrentOrganizationWorkspace({
+      walletAddress: wallet,
+      network: requireRequestNetwork(req),
+    });
+    if (!workspace) {
+      res.status(404).json({ error: 'No organization workspace found for this wallet' });
+      return;
+    }
+    res.json(workspace);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'OrganizationNetworkError') {
+      const statusCode =
+        'statusCode' in error && typeof error.statusCode === 'number'
+          ? error.statusCode
+          : 400;
+      res.status(statusCode).json({ error: error.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to load organization workspace' });
+  }
+});
+
+/**
+ * @openapi
+ * /organizations/role-matrix:
+ *   get:
+ *     tags: [Organizations]
+ *     summary: Get the server-authoritative role/action matrix
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200:
+ *         description: Matrix version and allowed actions for each organization role
+ */
+router.get('/role-matrix', (_req: Request, res: Response) => {
+  const roles = Object.fromEntries(
+    ORGANIZATION_ROLES.map((role) => [
+      role,
+      Array.from(ORG_ROLE_ACTION_MATRIX[role]),
+    ]),
+  );
+  res.json({ version: 'organization-role-matrix-v1', roles });
+});
 
 /**
  * @openapi
@@ -378,6 +457,101 @@ router.delete(
         }
       }
       res.status(500).json({ error: 'Failed to remove member' });
+    }
+  },
+);
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/members/{walletAddress}/role:
+ *   patch:
+ *     tags: [Organizations]
+ *     summary: Change a member's organization role
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: walletAddress
+ *         required: true
+ *         schema: { type: string }
+ *       - in: header
+ *         name: X-Stellar-Network
+ *         required: false
+ *         schema: { type: string, enum: [testnet, mainnet] }
+ *       - in: query
+ *         name: network
+ *         schema: { type: string, enum: [testnet, mainnet] }
+ *         description: Falls back to the server-configured network when omitted
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [role]
+ *             properties:
+ *               role:
+ *                 type: string
+ *                 enum: [OWNER, ADMIN, MEMBER]
+ *     responses:
+ *       200:
+ *         description: Updated member role
+ *       400:
+ *         description: Invalid role
+ *       403:
+ *         description: Caller is not authorized to change the role
+ *       404:
+ *         description: Organization or member not found on this network
+ *       409:
+ *         description: The last owner cannot be demoted
+ */
+router.patch(
+  '/:organizationId/members/:walletAddress/role',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationAction('role:change'),
+  async (req: Request, res: Response) => {
+    const { organizationId, walletAddress } = req.params;
+    const network = requireRequestNetwork(req);
+    const actor = getAuthenticatedWallet(req);
+    const { role } = req.body as { role?: OrganizationRole };
+
+    if (!role || !ORGANIZATION_ROLES.includes(role)) {
+      res.status(400).json({ error: 'role must be one of OWNER, ADMIN, or MEMBER' });
+      return;
+    }
+    if (!actor) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    try {
+      const result = await changeMemberRole({
+        organizationId,
+        network,
+        actorWalletAddress: actor,
+        targetWalletAddress: walletAddress,
+        role,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof Error) {
+        if (err.message.includes('not found') || err.message.includes('not a member')) {
+          res.status(404).json({ error: err.message });
+          return;
+        }
+        if (err.message.includes('last owner')) {
+          res.status(409).json({ error: err.message });
+          return;
+        }
+        if (err.message.includes('not authorized') || err.message.includes('owner role')) {
+          res.status(403).json({ error: err.message });
+          return;
+        }
+      }
+      res.status(500).json({ error: 'Failed to change member role' });
     }
   },
 );

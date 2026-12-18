@@ -51,6 +51,16 @@ describe('ClaimableAmountService', () => {
     expect(result.claimableAmount).toBe('15');
     expect(result.actionable).toBe(true);
     expect(result.cached).toBe(false);
+    expect(result.calculation).toEqual({
+      version: 'soroban-claimable-v1',
+      ratePerSecond: '5',
+      effectiveElapsedSeconds: '3',
+      streamedBaseUnits: '15',
+      remainingCapBaseUnits: '400',
+      rawClaimableBaseUnits: '15',
+      actionableBaseUnits: '15',
+      capped: false,
+    });
   });
 
   it('caps claimable amount at remaining balance', () => {
@@ -70,6 +80,8 @@ describe('ClaimableAmountService', () => {
 
     expect(result.claimableAmount).toBe('100');
     expect(result.actionable).toBe(true);
+    expect(result.calculation.remainingCapBaseUnits).toBe('100');
+    expect(result.calculation.capped).toBe(true);
   });
 
   it('returns zero when stream is inactive', () => {

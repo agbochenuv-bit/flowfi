@@ -228,7 +228,7 @@
                 { "key": "at", "value": "", "description": "Optional Unix timestamp to calculate claimable at a specific time.", "disabled": true }
               ]
             },
-            "description": "Calculate the actionable claimable amount for a stream. Supports caching."
+            "description": "Calculate the actionable claimable amount for a stream. The response includes the calculation version, rate and elapsed time, accrued and remaining base-unit amounts, cap status, and indexer freshness metadata when available. Live chain results may omit the calculation trace."
           },
           "response": [
             {
@@ -237,7 +237,7 @@
               "code": 200,
               "_postman_previewlanguage": "json",
               "header": [{ "key": "Content-Type", "value": "application/json; charset=utf-8" }],
-              "body": "{\n  \"streamId\": 1,\n  \"claimableAmount\": \"5000\",\n  \"actionable\": true,\n  \"calculatedAt\": \"2024-02-21T14:30:00.000Z\",\n  \"cached\": false\n}"
+              "body": "{\n  \"streamId\": 1,\n  \"claimableAmount\": \"5000\",\n  \"actionable\": true,\n  \"calculatedAt\": 1708533000,\n  \"calculation\": {\n    \"version\": \"soroban-claimable-v1\",\n    \"ratePerSecond\": \"5\",\n    \"effectiveElapsedSeconds\": \"1000\",\n    \"streamedBaseUnits\": \"5000\",\n    \"remainingCapBaseUnits\": \"9000\",\n    \"rawClaimableBaseUnits\": \"5000\",\n    \"actionableBaseUnits\": \"5000\",\n    \"capped\": false\n  },\n  \"freshness\": {\n    \"source\": \"indexer\",\n    \"verifiedCheckpointLedger\": 12345,\n    \"indexedLedger\": 12345,\n    \"finality\": \"verified\"\n  },\n  \"cached\": false\n}"
             }
           ]
         },
@@ -338,6 +338,68 @@
               "path": ["v1", "streams", "{{streamId}}", "top-up"]
             },
             "description": "Add additional funds to an existing active stream. Only the original sender can top up."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Organizations",
+      "description": "Wallet-authenticated organization workspace and role management. All endpoints are prefixed with `/v1/organizations`.",
+      "item": [
+        {
+          "name": "Get current organization workspace",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" },
+              { "key": "X-Stellar-Network", "value": "testnet" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/current",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "current"]
+            },
+            "description": "Returns the authenticated wallet's first organization workspace on the selected network."
+          },
+          "response": []
+        },
+        {
+          "name": "Get organization role matrix",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/role-matrix",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "role-matrix"]
+            },
+            "description": "Returns the server-authoritative versioned role/action matrix used to explain role changes."
+          },
+          "response": []
+        },
+        {
+          "name": "Change member role",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" },
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Stellar-Network", "value": "testnet" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"role\": \"ADMIN\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/members/{{memberWalletAddress}}/role",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "{{organizationId}}", "members", "{{memberWalletAddress}}", "role"]
+            },
+            "description": "Changes a member role after an informational impact review. The server enforces authorization and prevents demoting the last owner."
           },
           "response": []
         }

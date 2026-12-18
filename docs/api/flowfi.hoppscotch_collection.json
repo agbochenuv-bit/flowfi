@@ -157,6 +157,68 @@
     },
     {
       "v": 1,
+      "id": "d44f6a20-8c31-4e29-9f52-7a06e5b3c814",
+      "name": "Organizations",
+      "folders": [],
+      "requests": [
+        {
+          "v": "1",
+          "id": "d44f6a20-8c31-4e29-9f52-7a06e5b3c815",
+          "name": "Get current organization workspace",
+          "method": "GET",
+          "endpoint": "<<baseUrl>>/v1/organizations/current",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<authToken>>", "active": true },
+            { "key": "X-Stellar-Network", "value": "testnet", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": null, "body": null },
+          "requestVariables": []
+        },
+        {
+          "v": "1",
+          "id": "d44f6a20-8c31-4e29-9f52-7a06e5b3c816",
+          "name": "Get organization role matrix",
+          "method": "GET",
+          "endpoint": "<<baseUrl>>/v1/organizations/role-matrix",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<authToken>>", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": null, "body": null },
+          "requestVariables": []
+        },
+        {
+          "v": "1",
+          "id": "d44f6a20-8c31-4e29-9f52-7a06e5b3c817",
+          "name": "Change member role",
+          "method": "PATCH",
+          "endpoint": "<<baseUrl>>/v1/organizations/<<organizationId>>/members/<<memberWalletAddress>>/role",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<authToken>>", "active": true },
+            { "key": "Content-Type", "value": "application/json", "active": true },
+            { "key": "X-Stellar-Network", "value": "testnet", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"role\": \"ADMIN\"\n}"
+          },
+          "requestVariables": []
+        }
+      ]
+    },
+    {
+      "v": 1,
       "id": "a7b8c9d0-e1f2-3456-abcd-456789012347",
       "name": "Users",
       "folders": [],

@@ -10,6 +10,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useNetwork } from "@/context/NetworkContext";
 import { fetchIncomingStreams, type IncomingStreamRecord } from "@/lib/api/streams";
 import { logger } from "@/lib/logger";
 import {
@@ -19,8 +20,16 @@ import {
 } from "@/lib/soroban";
 import type { WalletSession } from "@/lib/wallet";
 
-export function incomingStreamsQueryKey(publicKey: string | null | undefined) {
-  return ["incoming-streams", publicKey] as const;
+function currentNetworkScope(): string {
+  if (typeof window === "undefined") return "testnet";
+  return window.localStorage.getItem("flowfi.network") ?? "testnet";
+}
+
+export function incomingStreamsQueryKey(
+  publicKey: string | null | undefined,
+  network = currentNetworkScope(),
+) {
+  return ["incoming-streams", network, publicKey] as const;
 }
 
 // Current production behavior: no automatic polling. Tests can override this
@@ -36,8 +45,9 @@ export function useIncomingStreams(
   publicKey: string | null | undefined,
   options?: UseIncomingStreamsOptions,
 ) {
+  const { networkId: networkScope } = useNetwork();
   return useQuery({
-    queryKey: incomingStreamsQueryKey(publicKey),
+    queryKey: incomingStreamsQueryKey(publicKey, networkScope),
     queryFn: () => fetchIncomingStreams(publicKey!, undefined, options?.authToken),
     enabled: Boolean(publicKey),
     refetchInterval:
@@ -59,6 +69,7 @@ export function useWithdrawIncomingStream(
   },
 ) {
   const queryClient = useQueryClient();
+  const { networkId: networkScope } = useNetwork();
 
   // Ref to the active poll AbortController so we can cancel on unmount/
   // wallet change. Each mutation resets it.
@@ -71,7 +82,7 @@ export function useWithdrawIncomingStream(
       pollControllerRef.current?.abort();
       pollControllerRef.current = null;
     };
-  }, [publicKey]);
+  }, [networkScope, publicKey]);
 
   const pollIndexer = useCallback(
     (
@@ -79,6 +90,7 @@ export function useWithdrawIncomingStream(
       streamId: number,
       oldWithdrawn: number,
       expectedWithdrawn: number,
+      network: string,
     ) => {
       // Abort any previous poll that may still be running
       pollControllerRef.current?.abort();
@@ -90,6 +102,7 @@ export function useWithdrawIncomingStream(
         streamId,
         oldWithdrawn,
         expectedWithdrawn,
+        network,
         queryClient,
         controller.signal,
         authToken,
@@ -115,11 +128,11 @@ export function useWithdrawIncomingStream(
 
       // Cancel any outgoing refetches (so they don't overwrite our optimistic update)
       await queryClient.cancelQueries({
-        queryKey: incomingStreamsQueryKey(publicKey),
+        queryKey: incomingStreamsQueryKey(publicKey, networkScope),
       });
 
       const cachedStreams = queryClient.getQueryData<IncomingStreamRecord[]>(
-        incomingStreamsQueryKey(publicKey),
+        incomingStreamsQueryKey(publicKey, networkScope),
       );
 
       let expectedWithdrawn = stream.withdrawn;
@@ -154,6 +167,7 @@ export function useWithdrawIncomingStream(
           stream.streamId,
           stream.withdrawn,
           targetWithdrawn,
+          networkScope,
         );
       }
 
@@ -172,6 +186,7 @@ async function pollIndexerForWithdraw(
   streamId: number,
   oldWithdrawn: number,
   expectedWithdrawn: number,
+  network: string,
   queryClient: ReturnType<typeof useQueryClient>,
   signal?: AbortSignal,
   authToken?: string | null,
@@ -199,7 +214,7 @@ async function pollIndexerForWithdraw(
         (updatedStream.withdrawn > oldWithdrawn ||
           updatedStream.withdrawn >= expectedWithdrawn - 0.000001)
       ) {
-        queryClient.setQueryData(incomingStreamsQueryKey(publicKey), streams);
+        queryClient.setQueryData(incomingStreamsQueryKey(publicKey, network), streams);
         return;
       }
     } catch (err) {
@@ -212,7 +227,7 @@ async function pollIndexerForWithdraw(
   }
   if (!signal?.aborted) {
     await queryClient.invalidateQueries({
-      queryKey: incomingStreamsQueryKey(publicKey),
+      queryKey: incomingStreamsQueryKey(publicKey, network),
     });
   }
 }

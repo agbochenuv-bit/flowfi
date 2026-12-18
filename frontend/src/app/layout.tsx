@@ -83,27 +83,27 @@ export default function RootLayout({
           storageKey="flowfi-theme"
           disableTransitionOnChange
         >
-          <QueryProvider>
-            <NetworkProvider>
-              <WalletProvider>
+          <NetworkProvider>
+            <WalletProvider>
+              <QueryProvider>
                 <Navbar />
                 <WalletMismatchBanner />
-              <Toaster
-                position="top-right"
-                toastOptions={{
-                  duration: 4000,
-                  style: {
-                    background: "#111",
-                    color: "#fff",
-                    border: "1px solid #333",
-                    borderRadius: "12px",
-                  },
-                }}
-              />
-              {children}
-              </WalletProvider>
-            </NetworkProvider>
-          </QueryProvider>
+                <Toaster
+                  position="top-right"
+                  toastOptions={{
+                    duration: 4000,
+                    style: {
+                      background: "#111",
+                      color: "#fff",
+                      border: "1px solid #333",
+                      borderRadius: "12px",
+                    },
+                  }}
+                />
+                {children}
+              </QueryProvider>
+            </WalletProvider>
+          </NetworkProvider>
         </ThemeProvider>
       </body>
     </html>

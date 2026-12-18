@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from "react";
 import { Copy, Check, LogOut, Moon, Sun, Bell, Globe, Volume2, Users, UserPlus, Trash2, ShieldAlert } from "lucide-react";
 import { STELLAR_NETWORK, shortenPublicKey } from "@/lib/wallet";
 import { useWallet } from "@/context/wallet-context";
+import { useNetwork } from "@/context/NetworkContext";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { formatNetwork } from "@/lib/wallet";
@@ -14,6 +15,7 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { DisconnectConfirmModal } from "@/components/wallet/DisconnectConfirmModal";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { SOUND_STORAGE_KEY } from "@/lib/transaction-feedback";
+import { clearProtectedQueryCache } from "@/components/providers/query-provider";
 import {
   NOTIFICATION_EVENT_TYPES,
   NOTIFICATION_EVENT_LABELS,
@@ -56,11 +58,37 @@ interface OrgWorkspace {
   invitations: OrgInvitation[];
 }
 
+interface OrganizationRoleMatrix {
+  version: string;
+  roles: Record<string, string[]>;
+}
+
+interface PendingRoleChange {
+  memberId: string;
+  role: OrgRole;
+  actorWallet: string;
+  network: string;
+  matrixVersion: string;
+}
+
 const ROLE_LABELS: Record<OrgRole, string> = {
   owner: "Owner",
   admin: "Admin",
   member: "Member",
   viewer: "Viewer",
+};
+
+const ROLE_ACTION_LABELS: Record<string, string> = {
+  "organization:read": "Read organization details",
+  "organization:update": "Update organization settings",
+  "organization:delete": "Delete the organization",
+  "member:invite": "Invite members",
+  "member:accept": "Accept invitations",
+  "member:remove": "Remove members",
+  "member:list": "View the member list",
+  "role:change": "Change member roles",
+  "treasury:read": "Read treasury summaries",
+  "network:resolve": "Resolve organization network scope",
 };
 
 const INVITATION_STATUS_STYLES: Record<InvitationStatus, string> = {
@@ -150,6 +178,7 @@ function persistSettings(settings: Settings): void {
 export default function SettingsContent() {
   const router = useRouter();
   const { session, disconnect, isHydrated, authToken } = useWallet();
+  const { networkId } = useNetwork();
 
   const [draft, setDraft] = useState<Settings>(() => loadSavedSettings());
   const [saved, setSaved] = useState<Settings>(() => loadSavedSettings());
@@ -166,6 +195,12 @@ export default function SettingsContent() {
   const [inviteRole, setInviteRole] = useState<OrgRole>("member");
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [signingBlocked, setSigningBlocked] = useState<string | null>(null);
+  const [roleMatrix, setRoleMatrix] = useState<OrganizationRoleMatrix | null>(null);
+  const [roleMatrixError, setRoleMatrixError] = useState<string | null>(null);
+  const [pendingRoleChange, setPendingRoleChange] = useState<PendingRoleChange | null>(null);
+  const [roleChangeBusy, setRoleChangeBusy] = useState(false);
+  const [roleChangeError, setRoleChangeError] = useState<string | null>(null);
+  const [roleImpactReviewed, setRoleImpactReviewed] = useState(false);
 
   const currentMember = useMemo<OrgMember | undefined>(() => {
     if (!org || !session?.publicKey) return undefined;
@@ -173,15 +208,84 @@ export default function SettingsContent() {
   }, [org, session?.publicKey]);
 
   const canManage = canManageMembers(currentMember?.role);
+  const pendingRoleTarget = pendingRoleChange
+    ? org?.members.find((member) => member.id === pendingRoleChange.memberId)
+    : undefined;
+  const roleBeforeActions =
+    pendingRoleTarget && roleMatrix
+      ? roleMatrix.roles[pendingRoleTarget.role.toUpperCase()] ?? []
+      : [];
+  const roleAfterActions =
+    pendingRoleChange && roleMatrix
+      ? roleMatrix.roles[pendingRoleChange.role.toUpperCase()] ?? []
+      : [];
+  const gainedRoleActions = roleAfterActions.filter((action) => !roleBeforeActions.includes(action));
+  const lostRoleActions = roleBeforeActions.filter((action) => !roleAfterActions.includes(action));
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!authToken) {
+      setRoleMatrix(null);
+      setRoleMatrixError("Connect and authenticate a wallet to review organization permissions.");
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const fetchRoleMatrix = async () => {
+      try {
+        const response = await fetch(`${INDEXER_URL}/organizations/role-matrix`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        const data = (await response.json()) as OrganizationRoleMatrix;
+        if (!data.version || !data.roles || typeof data.roles !== "object") {
+          throw new Error("The organization role matrix response is invalid.");
+        }
+        if (!cancelled) {
+          setRoleMatrix(data);
+          setRoleMatrixError(null);
+        }
+      } catch (matrixError) {
+        if (!cancelled) {
+          setRoleMatrix(null);
+          setRoleMatrixError(
+            matrixError instanceof Error
+              ? matrixError.message
+              : "Unable to load the organization role matrix.",
+          );
+        }
+      }
+    };
+
+    void fetchRoleMatrix();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken]);
 
   useEffect(() => {
     let cancelled = false;
     const fetchOrg = async () => {
+      if (!authToken) {
+        setOrg(null);
+        setOrgLoading(false);
+        return;
+      }
       setOrgLoading(true);
       setOrgError(null);
       try {
-        const response = await fetch(`${INDEXER_URL}/organizations/current`);
+        const response = await fetch(`${INDEXER_URL}/organizations/current`, {
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            "X-Stellar-Network": networkId,
+          },
+        });
         if (!response.ok) {
+          if (response.status === 404) {
+            if (!cancelled) setOrg(null);
+            return;
+          }
           throw new Error(`Request failed (${response.status})`);
         }
         const data = (await response.json()) as OrgWorkspace;
@@ -196,7 +300,19 @@ export default function SettingsContent() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authToken, networkId]);
+
+  useEffect(() => {
+    if (
+      pendingRoleChange &&
+      (pendingRoleChange.network !== networkId ||
+        pendingRoleChange.actorWallet !== session?.publicKey)
+    ) {
+      setPendingRoleChange(null);
+      setRoleImpactReviewed(false);
+      setRoleChangeError("Your wallet or network changed. Review the role change again.");
+    }
+  }, [networkId, pendingRoleChange, session?.publicKey]);
 
   const guardSigning = (actingMember: OrgMember | undefined): boolean => {
     if (!session?.publicKey) {
@@ -253,17 +369,111 @@ export default function SettingsContent() {
 
   const handleChangeRole = (memberId: string, role: OrgRole) => {
     if (!org || !currentMember) return;
-    if (!guardSigning(currentMember)) return;
+    if (!session?.publicKey || !guardSigning(currentMember)) return;
     const target = org.members.find((m) => m.id === memberId);
     if (!target || !canChangeRole(currentMember.role, target.role)) {
       toast.error("You do not have permission to change this role.");
       return;
     }
-    setOrg({
-      ...org,
-      members: org.members.map((m) => (m.id === memberId ? { ...m, role } : m)),
+    if (target.role === role) return;
+    if (!roleMatrix) {
+      toast.error(roleMatrixError ?? "The organization role matrix is unavailable.");
+      return;
+    }
+    setRoleChangeError(null);
+    setRoleImpactReviewed(false);
+    setPendingRoleChange({
+      memberId,
+      role,
+      actorWallet: session.publicKey,
+      network: networkId,
+      matrixVersion: roleMatrix.version,
     });
-    toast.success("Role updated");
+  };
+
+  const handleConfirmRoleChange = async () => {
+    if (!pendingRoleChange || !org || !currentMember || !authToken) return;
+    if (!roleImpactReviewed) {
+      setRoleChangeError("Review and acknowledge the changed permissions before confirming.");
+      return;
+    }
+    if (
+      !guardSigning(currentMember) ||
+      session?.publicKey !== pendingRoleChange.actorWallet ||
+      networkId !== pendingRoleChange.network
+    ) {
+      setRoleChangeError("Your wallet, network, or organization membership changed. Review the role change again.");
+      setPendingRoleChange(null);
+      return;
+    }
+
+    const target = org.members.find((member) => member.id === pendingRoleChange.memberId);
+    if (!target || !canChangeRole(currentMember.role, target.role)) {
+      setRoleChangeError("The target member or your permissions changed. Reload the workspace and try again.");
+      setPendingRoleChange(null);
+      return;
+    }
+
+    setRoleChangeBusy(true);
+    setRoleChangeError(null);
+    try {
+      const matrixResponse = await fetch(`${INDEXER_URL}/organizations/role-matrix`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!matrixResponse.ok) {
+        throw new Error(`Unable to refresh the role matrix (${matrixResponse.status})`);
+      }
+      const latestMatrix = (await matrixResponse.json()) as OrganizationRoleMatrix;
+      if (latestMatrix.version !== pendingRoleChange.matrixVersion) {
+        setRoleMatrix(latestMatrix);
+        setPendingRoleChange(null);
+        throw new Error("Organization permissions changed. Review the updated impact before confirming.");
+      }
+
+      const url = `${INDEXER_URL}/organizations/${encodeURIComponent(org.id)}/members/${encodeURIComponent(target.wallet)}/role?${new URLSearchParams({ network: pendingRoleChange.network })}`;
+      const response = await fetch(url, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "Content-Type": "application/json",
+          "X-Stellar-Network": pendingRoleChange.network,
+        },
+        body: JSON.stringify({ role: pendingRoleChange.role.toUpperCase() }),
+      });
+      if (!response.ok) {
+        const responseBody = await response.text();
+        let detail = responseBody || response.statusText;
+        try {
+          const parsed = JSON.parse(responseBody) as { error?: string };
+          if (parsed.error) detail = parsed.error;
+        } catch {
+          // Keep the response text when the server does not return JSON.
+        }
+        throw new Error(detail || `Role update failed (${response.status})`);
+      }
+      const updated = (await response.json()) as { role?: string };
+      if (updated.role !== pendingRoleChange.role.toUpperCase()) {
+        throw new Error("The server returned an unexpected role after the update.");
+      }
+
+      setOrg({
+        ...org,
+        members: org.members.map((member) =>
+          member.id === target.id ? { ...member, role: pendingRoleChange.role } : member,
+        ),
+      });
+      clearProtectedQueryCache();
+      setPendingRoleChange(null);
+      setRoleImpactReviewed(false);
+      toast.success("Role updated");
+    } catch (changeError) {
+      const message =
+        changeError instanceof Error ? changeError.message : "Unable to update the member role.";
+      setRoleChangeError(message);
+      toast.error(message);
+    } finally {
+      setRoleChangeBusy(false);
+    }
   };
 
   const handleRemoveMember = (memberId: string) => {
@@ -695,6 +905,11 @@ export default function SettingsContent() {
                 <span>{signingBlocked}</span>
               </div>
             )}
+            {canManage && roleMatrixError && (
+              <p role="status" className="pl-12 text-xs text-amber-300">
+                Role changes are disabled until the server permission matrix is available: {roleMatrixError}
+              </p>
+            )}
 
             {orgLoading ? (
               <p className="text-sm opacity-60 pl-12">Loading workspace…</p>
@@ -735,19 +950,23 @@ export default function SettingsContent() {
                             <p className="text-xs font-mono opacity-60 truncate">{shortenPublicKey(member.wallet)}</p>
                           </div>
                           <div className="flex items-center gap-2 flex-shrink-0">
-                            {canManage && member.role !== "owner" ? (
+                            {canManage && member.role !== "owner" && member.role !== "viewer" ? (
                               <select
                                 aria-label={`Role for ${member.name}`}
                                 value={member.role}
                                 onChange={(e) => handleChangeRole(member.id, e.target.value as OrgRole)}
+                                disabled={!roleMatrix || roleChangeBusy}
                                 className="px-2 py-1 rounded-lg bg-black/40 dark:bg-white/40 border border-white/10 dark:border-black/10 text-white dark:text-black text-xs"
                               >
-                                {(["admin", "member", "viewer"] as OrgRole[]).map((r) => (
+                                {(["admin", "member", ...(member.role === "viewer" ? ["viewer"] : [])] as OrgRole[]).map((r) => (
                                   <option key={r} value={r}>{ROLE_LABELS[r]}</option>
                                 ))}
                               </select>
                             ) : (
-                              <span className="text-xs px-2 py-1 rounded-full border border-white/10 dark:border-black/10">
+                              <span
+                                className="text-xs px-2 py-1 rounded-full border border-white/10 dark:border-black/10"
+                                title={member.role === "viewer" ? "Legacy viewer roles are read-only." : undefined}
+                              >
                                 {ROLE_LABELS[member.role]}
                               </span>
                             )}
@@ -1012,6 +1231,83 @@ export default function SettingsContent() {
 
         </div>
       </div>
+      {pendingRoleChange && pendingRoleTarget && roleMatrix && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="role-impact-title"
+            className="w-full max-w-xl space-y-5 rounded-2xl border border-white/10 bg-slate-950 p-6 text-white shadow-2xl"
+          >
+            <header>
+              <p className="text-xs uppercase tracking-widest text-indigo-300">Organization permissions</p>
+              <h2 id="role-impact-title" className="mt-1 text-xl font-semibold">Review role impact</h2>
+              <p className="mt-2 text-sm text-slate-400">
+                {pendingRoleTarget.name}: {ROLE_LABELS[pendingRoleTarget.role]} → {ROLE_LABELS[pendingRoleChange.role]}
+              </p>
+            </header>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <h3 className="text-sm font-semibold text-emerald-300">Capabilities gained</h3>
+                {gainedRoleActions.length ? (
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-300">
+                    {gainedRoleActions.map((action) => (
+                      <li key={action}>{ROLE_ACTION_LABELS[action] ?? action}</li>
+                    ))}
+                  </ul>
+                ) : <p className="mt-2 text-sm text-slate-400">None</p>}
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-amber-300">Capabilities removed</h3>
+                {lostRoleActions.length ? (
+                  <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-300">
+                    {lostRoleActions.map((action) => (
+                      <li key={action}>{ROLE_ACTION_LABELS[action] ?? action}</li>
+                    ))}
+                  </ul>
+                ) : <p className="mt-2 text-sm text-slate-400">None</p>}
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400">
+              This preview comes from server policy matrix {roleMatrix.version}. The change is not applied until you confirm with your authenticated wallet session.
+            </p>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={roleImpactReviewed}
+                onChange={(event) => setRoleImpactReviewed(event.target.checked)}
+                className="mt-1"
+              />
+              I reviewed the capabilities this member will gain and lose.
+            </label>
+            {roleChangeError && <p role="alert" className="text-sm text-red-400">{roleChangeError}</p>}
+            <div className="flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingRoleChange(null);
+                  setRoleImpactReviewed(false);
+                  setRoleChangeError(null);
+                }}
+                disabled={roleChangeBusy}
+                className="rounded-lg border border-white/20 px-4 py-2 text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmRoleChange()}
+                disabled={!roleImpactReviewed || roleChangeBusy}
+                className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold disabled:opacity-50"
+              >
+                {roleChangeBusy ? "Applying…" : "Confirm role change"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

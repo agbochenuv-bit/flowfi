@@ -1,10 +1,16 @@
 import { useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import { useWallet } from '../hooks/useWallet';
+import { useNetwork } from '../context/NetworkContext';
 import { api } from './api';
 import type { BackendStream, Stream } from '../types/stream';
 
-export const dashboardQueryKey = ['dashboard'] as const;
+export function dashboardQueryKey(
+  publicKey: string | null | undefined,
+  network = 'testnet',
+) {
+  return ['dashboard', network, publicKey] as const;
+}
 
 export function mapBackendStreamToFrontend(stream: BackendStream): Stream {
   return {
@@ -63,9 +69,10 @@ export function getDashboardAnalytics(streams: Stream[]): DashboardAnalytics {
 
 export function useDashboard() {
   const { address } = useWallet();
+  const { networkId } = useNetwork();
 
   const query = useQuery({
-    queryKey: [...dashboardQueryKey, address],
+    queryKey: dashboardQueryKey(address, networkId),
     queryFn: async () => {
       if (!address) return [] as Stream[];
       const response = await api.getStreams({ sender: address, recipient: address });

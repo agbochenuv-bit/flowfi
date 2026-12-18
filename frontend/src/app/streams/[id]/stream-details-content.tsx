@@ -56,6 +56,27 @@ interface StreamDetail {
   updatedAt: string;
 }
 
+interface ClaimableTrace {
+  source?: string;
+  calculation?: {
+    version: string;
+    ratePerSecond: string;
+    effectiveElapsedSeconds: string;
+    streamedBaseUnits: string | null;
+    remainingCapBaseUnits: string;
+    rawClaimableBaseUnits: string;
+    actionableBaseUnits: string;
+    capped: boolean;
+  };
+  freshness?: {
+    source?: string;
+    finality?: string;
+    verifiedCheckpointLedger?: number | null;
+    indexedLedger?: number | null;
+    evaluatedAt?: string;
+  };
+}
+
 const API_BASE_URL = `${getApiBaseUrl()}/v1`;
 const EVENTS_PER_PAGE = 10;
 
@@ -90,6 +111,8 @@ export default function StreamDetailsContent({ streamId }: { streamId: string })
   const [eventsTotal, setEventsTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [claimableTrace, setClaimableTrace] = useState<ClaimableTrace | null>(null);
+  const [claimableTraceError, setClaimableTraceError] = useState<string | null>(null);
 
   const [topUpAmount, setTopUpAmount] = useState("");
   const [showTopUp, setShowTopUp] = useState(false);
@@ -178,6 +201,26 @@ export default function StreamDetailsContent({ streamId }: { streamId: string })
     }
   }, [streamId]);
 
+  const fetchClaimableTrace = useCallback(async (signal?: AbortSignal) => {
+    if (!streamId) return;
+    try {
+      const response = await fetch(`${API_BASE_URL}/streams/${streamId}/claimable`, {
+        signal,
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`Unable to load claimable explanation (${response.status})`);
+      const data = (await response.json()) as ClaimableTrace;
+      setClaimableTrace(data);
+      setClaimableTraceError(null);
+    } catch (traceError) {
+      if (traceError instanceof Error && traceError.name === "AbortError") return;
+      setClaimableTraceError(
+        traceError instanceof Error ? traceError.message : "Unable to load claimable explanation.",
+      );
+      logger.warn("Failed to fetch claimable explanation:", traceError);
+    }
+  }, [streamId]);
+
   useEffect(() => {
     if (!isHydrated) return;
 
@@ -185,26 +228,35 @@ export default function StreamDetailsContent({ streamId }: { streamId: string })
 
     const loadData = async () => {
       setLoading(true);
-      await Promise.all([fetchStream(controller.signal), fetchEvents(1, controller.signal)]);
+      await Promise.all([
+        fetchStream(controller.signal),
+        fetchEvents(1, controller.signal),
+        fetchClaimableTrace(controller.signal),
+      ]);
       setLoading(false);
     };
 
     loadData();
 
     return () => controller.abort();
-  }, [isHydrated, fetchStream, fetchEvents]);
+  }, [isHydrated, fetchStream, fetchEvents, fetchClaimableTrace]);
 
   useEffect(() => {
     const controller = new AbortController();
 
     const refreshStreamData = async () => {
       if (streamEvents.length > 0) {
-        await Promise.all([fetchStream(controller.signal), fetchEvents(eventsPage, controller.signal)]);
+        await Promise.all([
+          fetchStream(controller.signal),
+          fetchEvents(eventsPage, controller.signal),
+          fetchClaimableTrace(controller.signal),
+        ]);
       }
     };
 
-    refreshStreamData();    return () => controller.abort();
-  }, [streamEvents, fetchStream, fetchEvents, eventsPage]);
+    refreshStreamData();
+    return () => controller.abort();
+  }, [streamEvents, fetchStream, fetchEvents, fetchClaimableTrace, eventsPage]);
 
   // #419 — re-anchor the client-side ticking claimable amount against the API
   // every 30s while the stream is ACTIVE, so any drift between the local
@@ -214,9 +266,10 @@ export default function StreamDetailsContent({ streamId }: { streamId: string })
     if (!streamIsLive) return;
     const intervalId = window.setInterval(() => {
       void fetchStream();
+      void fetchClaimableTrace();
     }, 30_000);
     return () => window.clearInterval(intervalId);
-  }, [streamIsLive, fetchStream]);
+  }, [streamIsLive, fetchStream, fetchClaimableTrace]);
 
   const isSender = useMemo(() => {
     if (!session || !stream) return false;
@@ -601,6 +654,61 @@ export default function StreamDetailsContent({ streamId }: { streamId: string })
             pulseKey={isTicking ? pulseTick : undefined}
           />
         </div>
+
+        <details className="glass-card p-5">
+          <summary className="cursor-pointer font-semibold">
+            How the claimable amount is calculated
+          </summary>
+          <p className="mt-2 text-sm text-slate-400">
+            The breakdown is an explanation of the indexed calculation, not a transaction quote.
+            The contract remains authoritative when a withdrawal is submitted.
+          </p>
+          {claimableTraceError ? (
+            <p className="mt-3 text-sm text-amber-300" role="status">{claimableTraceError}</p>
+          ) : claimableTrace?.calculation ? (
+            <>
+              <dl className="mt-4 grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
+                <dt className="text-slate-400">Calculation version</dt>
+                <dd className="font-mono">{claimableTrace.calculation.version}</dd>
+                <dt className="text-slate-400">Rate per second (base units)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.ratePerSecond}</dd>
+                <dt className="text-slate-400">Effective elapsed time (seconds)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.effectiveElapsedSeconds}</dd>
+                <dt className="text-slate-400">Accrued amount (base units)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.streamedBaseUnits ?? "Overflow; capped at remaining amount"}</dd>
+                <dt className="text-slate-400">Remaining cap (base units)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.remainingCapBaseUnits}</dd>
+                <dt className="text-slate-400">Accrued before active-state check (base units)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.rawClaimableBaseUnits}</dd>
+                <dt className="text-slate-400">Actionable amount (base units)</dt>
+                <dd className="font-mono">{claimableTrace.calculation.actionableBaseUnits}</dd>
+                <dt className="text-slate-400">Source</dt>
+                <dd>{claimableTrace.source ?? claimableTrace.freshness?.source ?? "Unknown"}</dd>
+                <dt className="text-slate-400">Verified source checkpoint (ledger)</dt>
+                <dd className="font-mono">{claimableTrace.freshness?.verifiedCheckpointLedger ?? "Unavailable"}</dd>
+                <dt className="text-slate-400">Indexed ledger</dt>
+                <dd className="font-mono">{claimableTrace.freshness?.indexedLedger ?? "Unavailable"}</dd>
+                <dt className="text-slate-400">Finality</dt>
+                <dd>{claimableTrace.freshness?.finality ?? "Unknown"}</dd>
+                <dt className="text-slate-400">Evaluated at</dt>
+                <dd className="font-mono">{claimableTrace.freshness?.evaluatedAt ?? "Unavailable"}</dd>
+              </dl>
+              {claimableTrace.calculation.capped && (
+                <p className="mt-3 text-xs text-amber-300">
+                  Accrual is capped at the remaining deposited amount.
+                </p>
+              )}
+            </>
+          ) : claimableTrace ? (
+            <p className="mt-3 text-sm text-slate-400">
+              A calculation trace is unavailable for this live chain result.
+              Source: {claimableTrace.source ?? claimableTrace.freshness?.source ?? "unknown"}.
+              Verified checkpoint: {claimableTrace.freshness?.verifiedCheckpointLedger ?? "unavailable"}.
+            </p>
+          ) : (
+            <p className="mt-3 text-sm text-slate-400">Loading calculation details…</p>
+          )}
+        </details>
 
         {/* Progress */}
         <div className="glass-card p-6">

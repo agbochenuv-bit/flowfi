@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
+import { NetworkProvider } from "../context/NetworkContext";
 import {
   mapBackendStreamToFrontend,
   getDashboardAnalytics,
@@ -402,9 +403,9 @@ describe("useDashboard", () => {
   function makeWrapper(queryClient: QueryClient) {
     return function Wrapper({ children }: { children: React.ReactNode }) {
       return React.createElement(
-        QueryClientProvider,
-        { client: queryClient },
-        children,
+        NetworkProvider,
+        null,
+        React.createElement(QueryClientProvider, { client: queryClient }, children),
       );
     };
   }

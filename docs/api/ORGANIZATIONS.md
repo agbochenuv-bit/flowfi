@@ -67,6 +67,38 @@ and listing members.
 
 ## Endpoints
 
+### Current organization workspace
+
+`GET /organizations/current`
+
+Requires wallet authentication and resolves network scope from the
+`X-Stellar-Network` header, the `network` query parameter, or the server's
+configured network. Returns the first organization the authenticated wallet
+belongs to on that network, including members and invitations. Invitation
+tokens are never returned. A wallet without a membership receives `404`.
+
+### Role/action matrix
+
+`GET /organizations/role-matrix`
+
+Requires wallet authentication. Returns the server-authoritative role/action
+matrix used by the authorization middleware:
+
+```json
+{
+  "version": "organization-role-matrix-v1",
+  "roles": {
+    "OWNER": ["organization:read", "role:change"],
+    "ADMIN": ["organization:read", "role:change"],
+    "MEMBER": ["organization:read"]
+  }
+}
+```
+
+The example is abbreviated; the response contains the complete matrix. Clients
+must use the version and returned actions to explain impact, not to make
+authorization decisions.
+
 ### Create an organization
 
 `POST /organizations`
@@ -159,6 +191,20 @@ Requires `OWNER` or `ADMIN` (`member:remove`). The last OWNER cannot remove
 themselves; ownership must be transferred first.
 
 Response (200): `{ "removed": true }`
+
+### Change a member's role
+
+`PATCH /organizations/:organizationId/members/:walletAddress/role`
+
+Requires `OWNER` or `ADMIN` and the `role:change` action. The body accepts
+`{"role":"OWNER"}`, `{"role":"ADMIN"}`, or `{"role":"MEMBER"}`. An ADMIN cannot
+assign or modify an OWNER role. The last OWNER cannot be demoted. The
+authorization and last-owner check are performed by the server in a
+serializable transaction; a client-side impact preview is informational only.
+
+Response (200): `{ "walletAddress": "GABC...", "role": "ADMIN" }`
+
+Returns `409` if the update would demote the last OWNER.
 
 ### Treasury summary
 

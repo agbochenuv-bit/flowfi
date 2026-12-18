@@ -29,6 +29,21 @@ for auditing. The operation applies to the live database. Operational logs,
 backups and third-party copies follow their own retention lifecycle. Browser
 preferences are local to the device and can be cleared with its site data.
 
+## Browser session data
+
+Stream creation saves only the unsigned form fields (recipient, token, amount,
+duration, selected wallet address, and network) in tab-scoped session storage.
+Each draft is namespaced by wallet, organization, network, and authorization
+revision, and expires after 24 hours. Signed envelopes, authentication tokens,
+and private-key material are never included. Resuming returns to a review step
+that rechecks the active wallet, network, token contract, and exact base-unit
+amount before asking the wallet to submit.
+
+React Query clients are scoped to the current wallet, organization membership,
+network, and authorization revision. Changing that context tears down the old
+client and its subscriptions before mounting the new scope, preventing
+previous-context results from rendering during a switch.
+
 Apply the privacy receipt migration before using the endpoints. With a
 disposable PostgreSQL database, apply the schema, set `DATABASE_URL`, then run
 `npx vitest run tests/integration/privacy.test.ts` from the backend directory.

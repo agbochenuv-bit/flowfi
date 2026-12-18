@@ -1,6 +1,7 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import { useNetwork } from "@/context/NetworkContext";
 import { getApiBaseUrl } from "@/lib/api/_shared";
 
 /**
@@ -95,8 +96,10 @@ function normalizeToken(raw: unknown): TokenMetadata | null {
   };
 }
 
-async function fetchTokenMetadata(): Promise<TokenMetadata[]> {
-  const response = await fetch(`${getApiBaseUrl()}/v1/tokens`);
+async function fetchTokenMetadata(network: string): Promise<TokenMetadata[]> {
+  const response = await fetch(`${getApiBaseUrl()}/v1/tokens`, {
+    headers: { "X-Stellar-Network": network },
+  });
   if (!response.ok) throw new Error(`Failed to fetch token metadata (${response.status})`);
   const payload = (await response.json()) as { tokens?: unknown };
   if (!Array.isArray(payload.tokens)) return [];
@@ -135,9 +138,11 @@ export function isTokenMetadataTrusted(
 }
 
 export function useTokenMetadata(network?: string) {
+  const { networkId } = useNetwork();
+  const networkScope = network ?? networkId;
   return useQuery({
-    queryKey: TOKEN_METADATA_QUERY_KEY,
-    queryFn: fetchTokenMetadata,
+    queryKey: [...TOKEN_METADATA_QUERY_KEY, networkScope],
+    queryFn: () => fetchTokenMetadata(networkScope),
     staleTime: DEFAULT_TOKEN_METADATA_STALE_MS,
     gcTime: 24 * 60 * 60 * 1000,
     retry: 1,
