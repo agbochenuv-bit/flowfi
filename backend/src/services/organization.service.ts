@@ -1,5 +1,6 @@
 import { prisma } from '../lib/prisma.js';
 import { organizationRepository } from '../repositories/organization.repository.js';
+import { recordAuditEvent } from './audit.service.js';
 import * as crypto from 'crypto';
 import type { OrganizationMembershipRecord, OrganizationRole } from '../middleware/organization.js';
 
@@ -149,17 +150,29 @@ export async function inviteMember(input: {
   const token = cryptoRandomToken();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-  const invitation = await prisma.organizationInvitation.create({
-    data: {
-      organizationId,
-      walletAddress: inviteeWalletAddress,
-      role,
-      token,
-      status: 'PENDING',
-      expiresAt,
-      invitedBy: inviterWalletAddress,
-    },
-    select: { token: true, expiresAt: true },
+  const invitation = await prisma.$transaction(async (tx) => {
+    const created = await tx.organizationInvitation.create({
+      data: {
+        organizationId,
+        walletAddress: inviteeWalletAddress,
+        role,
+        token,
+        status: 'PENDING',
+        expiresAt,
+        invitedBy: inviterWalletAddress,
+      },
+      select: { id: true, token: true, expiresAt: true },
+    });
+    await recordAuditEvent({
+      actor: inviterWalletAddress,
+      action: 'organization.invitation.create',
+      targetType: 'organization_invitation',
+      targetId: created.id,
+      outcome: 'success',
+      after: { organizationId, walletAddress: inviteeWalletAddress, role },
+      metadata: { network },
+    }, tx);
+    return created;
   });
 
   return { token: invitation.token, expiresAt: invitation.expiresAt.toISOString() };
@@ -180,70 +193,85 @@ export async function acceptInvitation(input: {
 }> {
   const { token, walletAddress } = input;
 
-  const invitation = await prisma.organizationInvitation.findUnique({
-    where: { token },
-    include: { organization: true },
-  });
-
-  if (!invitation) {
-    throw new Error('Invitation not found');
-  }
-  if (invitation.status !== 'PENDING') {
-    throw new Error(`Invitation is ${invitation.status.toLowerCase()} and cannot be accepted`);
-  }
-  if (invitation.walletAddress !== walletAddress) {
-    throw new Error('Invitation is not addressed to this wallet');
-  }
-  if (invitation.expiresAt < new Date()) {
-    await prisma.organizationInvitation.update({
-      where: { id: invitation.id },
-      data: { status: 'EXPIRED' },
+  const result = await prisma.$transaction(async (tx) => {
+    const invitation = await tx.organizationInvitation.findUnique({
+      where: { token },
+      include: { organization: true },
     });
-    throw new Error('Invitation has expired');
-  }
 
-  // Idempotent: if a membership already exists, accept is a no-op success.
-  const existing = await prisma.organizationMember.findUnique({
-    where: {
-      organizationId_walletAddress: {
+    if (!invitation) throw new Error('Invitation not found');
+    if (invitation.status !== 'PENDING') {
+      throw new Error(`Invitation is ${invitation.status.toLowerCase()} and cannot be accepted`);
+    }
+    if (invitation.walletAddress !== walletAddress) {
+      throw new Error('Invitation is not addressed to this wallet');
+    }
+    if (invitation.expiresAt < new Date()) {
+      await tx.organizationInvitation.update({
+        where: { id: invitation.id },
+        data: { status: 'EXPIRED' },
+      });
+      await recordAuditEvent({
+        actor: walletAddress,
+        action: 'organization.invitation.expire',
+        targetType: 'organization_invitation',
+        targetId: invitation.id,
+        outcome: 'success',
+        before: { status: invitation.status },
+        after: { status: 'EXPIRED' },
+        metadata: { organizationId: invitation.organizationId, network: invitation.organization.network },
+      }, tx);
+      return { expired: true as const };
+    }
+
+    const existing = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: {
+          organizationId: invitation.organizationId,
+          walletAddress,
+        },
+      },
+    });
+    const membership = existing ?? await tx.organizationMember.create({
+      data: {
         organizationId: invitation.organizationId,
         walletAddress,
+        role: invitation.role,
+        invitedBy: invitation.invitedBy,
       },
-    },
-  });
-  if (existing) {
-    await prisma.organizationInvitation.update({
-      where: { id: invitation.id },
+    });
+
+    const accepted = await tx.organizationInvitation.updateMany({
+      where: { id: invitation.id, status: 'PENDING' },
       data: { status: 'ACCEPTED', acceptedAt: new Date() },
     });
+    if (accepted.count !== 1) {
+      throw new Error('Invitation cannot be accepted');
+    }
+    await recordAuditEvent({
+      actor: walletAddress,
+      action: 'organization.invitation.accept',
+      targetType: 'organization_invitation',
+      targetId: invitation.id,
+      outcome: 'success',
+      after: {
+        organizationId: invitation.organizationId,
+        walletAddress,
+        role: membership.role,
+      },
+      metadata: { network: invitation.organization.network },
+    }, tx);
+
     return {
-      organizationId: invitation.organizationId,
+      organizationId: membership.organizationId,
       organizationSlug: invitation.organization.slug,
       network: invitation.organization.network,
-      role: existing.role as OrganizationRole,
+      role: membership.role as OrganizationRole,
     };
-  }
-
-  const membership = await prisma.organizationMember.create({
-    data: {
-      organizationId: invitation.organizationId,
-      walletAddress,
-      role: invitation.role,
-      invitedBy: invitation.invitedBy,
-    },
   });
 
-  await prisma.organizationInvitation.update({
-    where: { id: invitation.id },
-    data: { status: 'ACCEPTED', acceptedAt: new Date() },
-  });
-
-  return {
-    organizationId: membership.organizationId,
-    organizationSlug: invitation.organization.slug,
-    network: invitation.organization.network,
-    role: membership.role as OrganizationRole,
-  };
+  if ('expired' in result) throw new Error('Invitation has expired');
+  return result;
 }
 
 /**
@@ -264,54 +292,195 @@ export async function removeMember(input: {
     targetWalletAddress,
   } = input;
 
-  const organization = await organizationRepository.findOrganizationByIdAndNetwork(
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT "id" FROM "Organization"
+      WHERE "id" = ${organizationId} AND "network" = ${network}
+      FOR UPDATE
+    `;
+    const organization = await tx.organization.findFirst({
+      where: { id: organizationId, network },
+      select: { id: true },
+    });
+    if (!organization) throw new Error('Organization not found on this network');
+
+    const actor = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: { organizationId, walletAddress: actorWalletAddress },
+      },
+    });
+    if (!actor) throw new Error('Actor is not a member of this organization');
+    if (actor.role !== 'OWNER' && actor.role !== 'ADMIN') {
+      throw new Error('Only owners and admins can remove members');
+    }
+
+    const target = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: { organizationId, walletAddress: targetWalletAddress },
+      },
+    });
+    if (!target) throw new Error('Target is not a member of this organization');
+
+    if (target.role === 'OWNER') {
+      if (actor.role !== 'OWNER') {
+        throw new Error('Only an owner can remove an owner');
+      }
+      const ownerCount = await tx.organizationMember.count({
+        where: { organizationId, role: 'OWNER' },
+      });
+      if (ownerCount <= 1) {
+        throw new Error('Cannot remove the last owner; transfer ownership first');
+      }
+    }
+
+    await tx.organizationMember.delete({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
+      },
+    });
+    await recordAuditEvent({
+      actor: actorWalletAddress,
+      action: 'organization.member.remove',
+      targetType: 'organization_member',
+      targetId: `${organizationId}:${targetWalletAddress}`,
+      outcome: 'success',
+      before: { role: target.role },
+      metadata: { network },
+    }, tx);
+
+    return { removed: true };
+  });
+}
+
+export async function revokeInvitation(input: {
+  organizationId: string;
+  network: string;
+  actorWalletAddress: string;
+  invitationId: string;
+}): Promise<{ revoked: boolean }> {
+  const { organizationId, network, actorWalletAddress, invitationId } = input;
+
+  return prisma.$transaction(async (tx) => {
+    const invitation = await tx.organizationInvitation.findFirst({
+      where: { id: invitationId, organizationId, organization: { network } },
+      include: { organization: true },
+    });
+    if (!invitation) throw new Error('Invitation not found on this network');
+    if (invitation.status !== 'PENDING') {
+      throw new Error(`Invitation is ${invitation.status.toLowerCase()} and cannot be revoked`);
+    }
+
+    const actor = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: { organizationId, walletAddress: actorWalletAddress },
+      },
+    });
+    if (!actor || (actor.role !== 'OWNER' && actor.role !== 'ADMIN')) {
+      throw new Error('Only owners and admins can revoke invitations');
+    }
+
+    const revoked = await tx.organizationInvitation.updateMany({
+      where: { id: invitationId, organizationId, status: 'PENDING' },
+      data: { status: 'REVOKED' },
+    });
+    if (revoked.count !== 1) throw new Error('Invitation cannot be revoked');
+    await recordAuditEvent({
+      actor: actorWalletAddress,
+      action: 'organization.invitation.revoke',
+      targetType: 'organization_invitation',
+      targetId: invitation.id,
+      outcome: 'success',
+      before: { status: invitation.status },
+      after: { status: 'REVOKED' },
+      metadata: { organizationId, network },
+    }, tx);
+    return { revoked: true };
+  });
+}
+
+export async function changeMemberRole(input: {
+  organizationId: string;
+  network: string;
+  actorWalletAddress: string;
+  targetWalletAddress: string;
+  role: OrganizationRole;
+}): Promise<{ walletAddress: string; role: OrganizationRole }> {
+  const {
     organizationId,
     network,
-  );
-  if (!organization) {
-    throw new Error('Organization not found on this network');
-  }
+    actorWalletAddress,
+    targetWalletAddress,
+    role,
+  } = input;
 
-  const actor = await prisma.organizationMember.findUnique({
-    where: {
-      organizationId_walletAddress: { organizationId, walletAddress: actorWalletAddress },
-    },
-  });
-  if (!actor) {
-    throw new Error('Actor is not a member of this organization');
-  }
-  if (actor.role !== 'OWNER' && actor.role !== 'ADMIN') {
-    throw new Error('Only owners and admins can remove members');
-  }
-
-  const target = await prisma.organizationMember.findUnique({
-    where: {
-      organizationId_walletAddress: { organizationId, walletAddress: targetWalletAddress },
-    },
-  });
-  if (!target) {
-    throw new Error('Target is not a member of this organization');
-  }
-
-  if (target.walletAddress === actorWalletAddress && actor.role === 'OWNER') {
-    const ownerCount = await prisma.organizationMember.count({
-      where: { organizationId, role: 'OWNER' },
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT "id" FROM "Organization"
+      WHERE "id" = ${organizationId} AND "network" = ${network}
+      FOR UPDATE
+    `;
+    const organization = await tx.organization.findFirst({
+      where: { id: organizationId, network },
+      select: { id: true },
     });
-    if (ownerCount <= 1) {
-      throw new Error('Cannot remove the last owner; transfer ownership first');
-    }
-  }
+    if (!organization) throw new Error('Organization not found on this network');
 
-  await prisma.organizationMember.delete({
-    where: {
-      organizationId_walletAddress: {
-        organizationId,
-        walletAddress: targetWalletAddress,
+    const actor = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: { organizationId, walletAddress: actorWalletAddress },
       },
-    },
-  });
+    });
+    if (!actor || (actor.role !== 'OWNER' && actor.role !== 'ADMIN')) {
+      throw new Error('Only owners and admins can change member roles');
+    }
 
-  return { removed: true };
+    const target = await tx.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: { organizationId, walletAddress: targetWalletAddress },
+      },
+    });
+    if (!target) throw new Error('Target is not a member of this organization');
+    if (target.role === 'OWNER' && actor.role !== 'OWNER') {
+      throw new Error('Only an owner can change an owner role');
+    }
+    if (role === 'OWNER' && actor.role !== 'OWNER') {
+      throw new Error('Only an owner can assign the OWNER role');
+    }
+    if (target.role === 'OWNER' && role !== 'OWNER') {
+      const ownerCount = await tx.organizationMember.count({
+        where: { organizationId, role: 'OWNER' },
+      });
+      if (ownerCount <= 1) {
+        throw new Error('Cannot demote the last owner; transfer ownership first');
+      }
+    }
+
+    const updated = await tx.organizationMember.update({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
+      },
+      data: { role },
+      select: { walletAddress: true, role: true },
+    });
+    await recordAuditEvent({
+      actor: actorWalletAddress,
+      action: 'organization.member.role_change',
+      targetType: 'organization_member',
+      targetId: `${organizationId}:${targetWalletAddress}`,
+      outcome: 'success',
+      before: { role: target.role },
+      after: { role: updated.role },
+      metadata: { network },
+    }, tx);
+
+    return { walletAddress: updated.walletAddress, role: updated.role as OrganizationRole };
+  });
 }
 
 /**

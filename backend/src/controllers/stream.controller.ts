@@ -3,7 +3,10 @@ import { z } from "zod";
 import { Prisma } from "../generated/prisma/index.js";
 import { prisma } from "../lib/prisma.js";
 import logger from "../logger.js";
-import { claimableAmountService } from "../services/claimable.service.js";
+import {
+  claimableAmountService,
+  CLAIMABLE_CALCULATION_VERSION,
+} from "../services/claimable.service.js";
 import {
   getStreamFromChain,
   getClaimableFromChain,
@@ -627,6 +630,7 @@ export const getStreamClaimableAmount = async (req: Request, res: Response) => {
           claimableAmount: chainClaimable,
           actionable: BigInt(chainClaimable) > 0n,
           calculatedAt: Math.floor(Date.now() / 1000),
+          calculationVersion: CLAIMABLE_CALCULATION_VERSION,
           cached: false,
           source: "chain",
           freshness,
@@ -649,6 +653,7 @@ export const getStreamClaimableAmount = async (req: Request, res: Response) => {
           claimableAmount: chainClaimable,
           actionable: BigInt(chainClaimable) > 0n,
           calculatedAt: Math.floor(Date.now() / 1000),
+          calculationVersion: CLAIMABLE_CALCULATION_VERSION,
           cached: false,
           source: "chain",
           freshness,

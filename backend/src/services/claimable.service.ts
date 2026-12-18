@@ -23,6 +23,7 @@ export interface ClaimableAmountResult {
   claimableAmount: string;
   actionable: boolean;
   calculatedAt: number;
+  calculationVersion: number;
   cached: boolean;
   cachedAt?: string;
 }
@@ -40,6 +41,7 @@ interface ClaimableServiceOptions {
  * that key churn by ~5x while staying well within the 5s cache TTL.
  */
 const CLAIMABLE_CACHE_BUCKET_SECONDS = 5;
+export const CLAIMABLE_CALCULATION_VERSION = 1;
 
 function clampI128(value: bigint): bigint {
   if (value > I128_MAX) return I128_MAX;
@@ -118,7 +120,7 @@ export class ClaimableAmountService {
     const cacheKeyBucket =
       Math.floor(calculatedAt / CLAIMABLE_CACHE_BUCKET_SECONDS) *
       CLAIMABLE_CACHE_BUCKET_SECONDS;
-    const cacheKey = `claimable:${stream.streamId}:${getStateFingerprint(stream)}:${cacheKeyBucket}`;
+    const cacheKey = `claimable:v${CLAIMABLE_CALCULATION_VERSION}:${stream.streamId}:${getStateFingerprint(stream)}:${cacheKeyBucket}`;
     const cachedEntry = cache.get<Omit<ClaimableAmountResult, 'cached'>>(cacheKey);
 
     if (cachedEntry) {
@@ -164,6 +166,7 @@ export class ClaimableAmountService {
       claimableAmount: actionableAmount.toString(),
       actionable: actionableAmount > 0n,
       calculatedAt,
+      calculationVersion: CLAIMABLE_CALCULATION_VERSION,
     };
 
     cache.set(cacheKey, value, this.cacheTtlMs / 1000);

@@ -91,6 +91,11 @@ vi.mock('../src/lib/tracing.js', () => ({
 import { prisma } from '../src/lib/prisma.js';
 import { sorobanEventWorker } from '../src/workers/soroban-event-worker.js';
 import * as indexerService from '../src/services/indexerService.js';
+import {
+  ContractConfigError,
+  normalizeEventSchemaRanges,
+  selectEventSchemaVersion,
+} from '../src/lib/indexer-contract-config.js';
 
 const mockedPrisma = prisma as unknown as {
   indexerState: {
@@ -134,6 +139,59 @@ function nativeToU64(value: number): xdr.ScVal {
   // scvU64 expects a Uint64, which is not constructible from a JS number.
   return xdr.ScVal.scvU64(xdr.Uint64.fromString(String(value)));
 }
+
+describe('Indexer event schema ranges', () => {
+  it('selects the schema version at inclusive upgrade boundaries', () => {
+    const ranges = normalizeEventSchemaRanges(
+      [
+        { fromLedger: 100, toLedger: 199, eventSchemaVersion: 1 },
+        { fromLedger: 200, toLedger: null, eventSchemaVersion: 2 },
+      ],
+      100,
+      1,
+    );
+
+    expect(selectEventSchemaVersion(ranges, 199)).toBe(1);
+    expect(selectEventSchemaVersion(ranges, 200)).toBe(2);
+  });
+
+  it.each([
+    [
+      'overlap',
+      [
+        { fromLedger: 100, toLedger: 199, eventSchemaVersion: 1 },
+        { fromLedger: 199, toLedger: null, eventSchemaVersion: 2 },
+      ],
+    ],
+    [
+      'gap',
+      [
+        { fromLedger: 100, toLedger: 199, eventSchemaVersion: 1 },
+        { fromLedger: 201, toLedger: null, eventSchemaVersion: 2 },
+      ],
+    ],
+    [
+      'unsupported version',
+      [{ fromLedger: 100, toLedger: null, eventSchemaVersion: 3 }],
+    ],
+  ])('rejects %s schema ranges', (_case, ranges) => {
+    expect(() => normalizeEventSchemaRanges(ranges, 100, 1)).toThrow(
+      ContractConfigError,
+    );
+  });
+
+  it('rejects a ledger not covered by a configured range', () => {
+    const ranges = normalizeEventSchemaRanges(
+      [{ fromLedger: 100, toLedger: 199, eventSchemaVersion: 1 }],
+      100,
+      1,
+    );
+
+    expect(() => selectEventSchemaVersion(ranges, 200)).toThrow(
+      ContractConfigError,
+    );
+  });
+});
 
 describe('Indexer Service', () => {
   beforeEach(() => {

@@ -2963,6 +2963,8 @@ export interface components {
             actionable: boolean;
             /** @description Whether the value came from cache or a fresh computation */
             cached?: boolean;
+            /** @description Claimable formula version, independent of the API schema version */
+            calculationVersion: number;
             /** @description Unix timestamp of the calculation */
             calculatedAt: number;
             /** @description Amount claimable at the requested time (i128 as string) */

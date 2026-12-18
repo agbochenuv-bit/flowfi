@@ -146,15 +146,20 @@ model IndexerState {
 // configuration exists the worker falls back to it.
 model IndexerContractConfig {
   id                 String   @id @default(uuid())
-  contractAddress    String   // Soroban contract address (C...)
-  networkPassphrase  String   // Stellar network passphrase identifying the network
-  startLedger        Int      @default(0) // Inclusive ledger to begin indexing from
-  lastLedger         Int      @default(0) // Last ledger successfully processed
-  lastCursor         String?  // Paging token of the last processed event for this deployment
-  eventSchemaVersion Int      @default(1) // Version of the event schema this deployment emits
+  configKey          String   @unique @map("config_key")
+  network            String
+  networkPassphrase  String   @map("network_passphrase")
+  contractAddress    String   @map("contract_address")
+  label              String?
+  startLedger        Int      @default(0) @map("start_ledger")
+  lastLedger         Int      @default(0) @map("last_ledger")
+  lastCursor         String?  @map("last_cursor")
+  eventSchemaVersion Int      @default(1) @map("event_schema_version")
+  eventSchemaRanges  Json     @default("[]") @map("event_schema_ranges")
+  leaseToken         Int      @default(0) @map("lease_token")
   enabled            Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
 
   // Relations
   events             StreamEvent[]
@@ -162,6 +167,7 @@ model IndexerContractConfig {
   @@unique([contractAddress, networkPassphrase])
   @@index([contractAddress, networkPassphrase])
   @@index([enabled])
+  @@map("indexer_contract_config")
 }
 
 // LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
@@ -199,6 +205,7 @@ model StreamEvent {
   timestamp       BigInt   // Unix timestamp
   metadata        String?  // JSON string for additional event data
   configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
+  eventSchemaVersion Int @default(1) // Decoder version selected for this event's ledger
   createdAt       DateTime @default(now())
 
   // Relations

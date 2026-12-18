@@ -208,4 +208,20 @@ Idempotency-Key: 8f14e45f-ceea-467a-...
 ### Retention
 
 - Idempotency records are retained for a bounded window (default 24 hours) after the original request completes. After expiry, the key may be reused as a new request.
-- Retention is durable across instance
+- Redis-backed records are shared across instances. If Redis is unavailable,
+  the helper's in-process fallback is limited to that process and is not
+  durable across restarts or replicas.
+
+### Organization Mutations
+
+Invitation creation, acceptance, revocation, and member role changes accept
+the same `Idempotency-Key` header. The scope includes the authenticated
+principal, organization (or invitation route), network, operation, and
+canonical request payload. A matching retry returns the original status and
+body; reusing the key for a different payload returns HTTP `409`
+`IDEMPOTENCY_CONFLICT`.
+
+Each successful organization mutation and its audit event are committed in
+the same database transaction. This preserves an audit record for each
+committed side effect; clients should still retain the key and retry within
+the 24-hour retention window when the response is lost.

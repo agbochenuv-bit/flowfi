@@ -15,10 +15,13 @@ import {
   inviteMember,
   acceptInvitation,
   removeMember,
+  revokeInvitation,
+  changeMemberRole,
   getTreasurySummary,
 } from '../../services/organization.service.js';
 import { organizationRepository } from '../../repositories/organization.repository.js';
 import { requireRequestNetwork } from '../../middleware/organization.js';
+import { idempotencyMiddleware } from '../../middleware/idempotency.middleware.js';
 
 const router = Router();
 
@@ -36,6 +39,10 @@ const router = Router();
 
 // All organization routes require an authenticated wallet.
 router.use(requireAuth);
+
+const organizationMutationIdempotency = idempotencyMiddleware({
+  wallet: (req) => getAuthenticatedWallet(req) ?? undefined,
+});
 
 /**
  * @openapi
@@ -215,6 +222,7 @@ router.get(
  */
 router.post(
   '/:organizationId/invitations',
+  organizationMutationIdempotency,
   requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
   requireOrganizationAction('member:invite'),
   async (req: Request, res: Response) => {
@@ -285,6 +293,7 @@ router.post(
  */
 router.post(
   '/invitations/:token/accept',
+  organizationMutationIdempotency,
   async (req: Request, res: Response) => {
     const { token } = req.params;
     const wallet = getAuthenticatedWallet(req);
@@ -347,6 +356,7 @@ router.post(
  */
 router.delete(
   '/:organizationId/members/:walletAddress',
+  organizationMutationIdempotency,
   requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
   requireOrganizationAction('member:remove'),
   async (req: Request, res: Response) => {
@@ -371,13 +381,105 @@ router.delete(
         if (
           err.message.includes('not a member') ||
           err.message.includes('not authorized') ||
-          err.message.includes('last owner')
+          err.message.includes('last owner') ||
+          err.message.includes('Only an owner')
         ) {
           res.status(403).json({ error: err.message });
           return;
         }
       }
       res.status(500).json({ error: 'Failed to remove member' });
+    }
+  },
+);
+
+/**
+ * Revoke a pending invitation. Retries with the same Idempotency-Key replay
+ * the original response instead of repeating the privileged mutation.
+ */
+router.delete(
+  '/:organizationId/invitations/:invitationId',
+  organizationMutationIdempotency,
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationAction('invitation:revoke'),
+  async (req: Request, res: Response) => {
+    const { organizationId, invitationId } = req.params;
+    const network = requireRequestNetwork(req);
+    const actor = getAuthenticatedWallet(req)!;
+
+    try {
+      const result = await revokeInvitation({
+        organizationId,
+        network,
+        actorWalletAddress: actor,
+        invitationId,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof Error) {
+        if (err.message.includes('not found')) {
+          res.status(404).json({ error: err.message });
+          return;
+        }
+        if (err.message.includes('Only owners') || err.message.includes('not authorized')) {
+          res.status(403).json({ error: err.message });
+          return;
+        }
+        if (err.message.includes('cannot be revoked')) {
+          res.status(409).json({ error: err.message });
+          return;
+        }
+      }
+      res.status(500).json({ error: 'Failed to revoke invitation' });
+    }
+  },
+);
+
+/**
+ * Change an existing member's role. OWNER assignment and changes to OWNER
+ * memberships are owner-only; the last owner cannot be demoted.
+ */
+router.patch(
+  '/:organizationId/members/:walletAddress/role',
+  organizationMutationIdempotency,
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationAction('role:change'),
+  async (req: Request, res: Response) => {
+    const { organizationId, walletAddress } = req.params;
+    const network = requireRequestNetwork(req);
+    const actor = getAuthenticatedWallet(req)!;
+    const role = (req.body as { role?: OrganizationRole } | undefined)?.role;
+
+    if (role !== 'OWNER' && role !== 'ADMIN' && role !== 'MEMBER') {
+      res.status(400).json({ error: 'role must be OWNER, ADMIN, or MEMBER' });
+      return;
+    }
+
+    try {
+      const result = await changeMemberRole({
+        organizationId,
+        network,
+        actorWalletAddress: actor,
+        targetWalletAddress: walletAddress,
+        role,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof Error) {
+        if (err.message.includes('not found')) {
+          res.status(404).json({ error: err.message });
+          return;
+        }
+        if (
+          err.message.includes('Only owners') ||
+          err.message.includes('Only an owner') ||
+          err.message.includes('last owner')
+        ) {
+          res.status(403).json({ error: err.message });
+          return;
+        }
+      }
+      res.status(500).json({ error: 'Failed to change member role' });
     }
   },
 );

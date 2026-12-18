@@ -141,6 +141,10 @@
             "description": "Unix timestamp of the calculation",
             "type": "integer"
           },
+          "calculationVersion": {
+            "description": "Claimable formula version, independent of the API schema version",
+            "type": "integer"
+          },
           "claimableAmount": {
             "description": "Amount claimable at the requested time (i128 as string)",
             "type": "string"
@@ -181,7 +185,8 @@
         "required": [
           "claimableAmount",
           "actionable",
-          "calculatedAt"
+          "calculatedAt",
+          "calculationVersion"
         ],
         "type": "object"
       },
@@ -983,6 +988,241 @@
           "amount"
         ],
         "type": "object"
+      },
+      "BatchStreamReadRequest": {
+        "description": "Bounded multi-stream read request (max 50 stream IDs, issue #229).",
+        "properties": {
+          "allowRpcFallback": {
+            "default": false,
+            "type": "boolean"
+          },
+          "at": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "includeClaimable": {
+            "default": false,
+            "type": "boolean"
+          },
+          "network": {
+            "enum": [
+              "testnet",
+              "mainnet"
+            ],
+            "type": "string"
+          },
+          "streamIds": {
+            "items": {
+              "oneOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "streamIds"
+        ],
+        "type": "object"
+      },
+      "BatchStreamReadResponse": {
+        "properties": {
+          "failedStreamIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "freshness": {
+            "$ref": "#/components/schemas/ChainFreshness"
+          },
+          "items": {
+            "items": {
+              "properties": {
+                "claimable": {
+                  "$ref": "#/components/schemas/ClaimableResponse"
+                },
+                "error": {
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "retryable": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "fieldStatuses": {
+                  "properties": {
+                    "claimable": {
+                      "$ref": "#/components/schemas/AggregateFieldStatus"
+                    },
+                    "stream": {
+                      "$ref": "#/components/schemas/AggregateFieldStatus"
+                    }
+                  },
+                  "required": [
+                    "stream"
+                  ],
+                  "type": "object"
+                },
+                "source": {
+                  "enum": [
+                    "indexer",
+                    "chain"
+                  ],
+                  "nullable": true,
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "found",
+                    "not_found",
+                    "error"
+                  ],
+                  "type": "string"
+                },
+                "stream": {
+                  "additionalProperties": true,
+                  "nullable": true,
+                  "type": "object"
+                },
+                "streamId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "streamId",
+                "status",
+                "source",
+                "stream",
+                "fieldStatuses"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "meta": {
+            "properties": {
+              "duplicateCount": {
+                "type": "integer"
+              },
+              "failedCount": {
+                "type": "integer"
+              },
+              "foundCount": {
+                "type": "integer"
+              },
+              "maxBatchSize": {
+                "type": "integer"
+              },
+              "missingCount": {
+                "type": "integer"
+              },
+              "partial": {
+                "type": "boolean"
+              },
+              "reasonCodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "recoveryHint": {
+                "nullable": true,
+                "type": "string"
+              },
+              "requestedCount": {
+                "type": "integer"
+              },
+              "rpcFallbackCap": {
+                "type": "integer"
+              },
+              "rpcFallbackCapped": {
+                "type": "boolean"
+              },
+              "rpcFallbacksUsed": {
+                "type": "integer"
+              },
+              "status": {
+                "$ref": "#/components/schemas/AggregateFieldState"
+              },
+              "uniqueCount": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "status",
+              "reasonCodes",
+              "recoveryHint"
+            ],
+            "type": "object"
+          },
+          "missingStreamIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "streams": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "streams",
+          "missingStreamIds",
+          "failedStreamIds",
+          "meta",
+          "freshness"
+        ],
+        "type": "object"
+      },
+      "AggregateFieldState": {
+        "enum": [
+          "fresh",
+          "stale",
+          "partial",
+          "unavailable",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "AggregateFieldStatus": {
+        "properties": {
+          "reasonCode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "recoveryHint": {
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AggregateFieldState"
+          }
+        },
+        "required": [
+          "status",
+          "reasonCode",
+          "recoveryHint"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -994,13 +1234,13 @@
       },
       "adminAuth": {
         "bearerFormat": "JWT",
-        "description": "Admin JWT — the token subject must match ADMIN_PUBLIC_KEY.",
+        "description": "Admin JWT \u2014 the token subject must match ADMIN_PUBLIC_KEY.",
         "scheme": "bearer",
         "type": "http"
       },
       "bearerAuth": {
         "bearerFormat": "JWT",
-        "description": "Alias for BearerAuth — used by route-level security annotations.",
+        "description": "Alias for BearerAuth \u2014 used by route-level security annotations.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -1011,7 +1251,7 @@
       "name": "FlowFi Team",
       "url": "https://github.com/LabsCrypt/flowfi"
     },
-    "description": "API documentation for FlowFi - Real-time payment streaming on Stellar\n\n## Performance & Caching\nThe API implements caching for frequently accessed endpoints, such as claimable amount calculations. \n- **Claimable Cache TTL**: 5 seconds\n- **Invalidation**: Automatically cleared when a withdrawal event occurs.\n\n## Sandbox Mode\n\nFlowFi API supports sandbox mode for testing without affecting production data.\n\n**Enable Sandbox Mode:**\n- Header: `X-Sandbox-Mode: true`\n- Query Parameter: `?sandbox=true`\n\n**Sandbox Features:**\n- Isolated database (separate from production)\n- All responses include `_sandbox` metadata\n- Response headers include `X-Sandbox-Mode: true`\n- Safe for testing and development\n\nSee [Sandbox Mode Documentation](../docs/SANDBOX_MODE.md) for details.\n\n## Error Envelope (v1)\n\nAll REST endpoints return a stable, versioned error envelope on failure:\n\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"Request validation failed\",\n    \"requestId\": \"3f1c2b9e-8a4d-4c6e-9f2a-1b7d5e0c9a83\",\n    \"version\": 1,\n    \"details\": [{ \"field\": \"recipient\", \"message\": \"must be a valid Stellar public key\" }]\n  }\n}\n```\n\n- `code` is a stable machine-readable identifier — switch on it, not on `message`.\n- `message` is always safe; internal exception text is never exposed.\n- `requestId` matches the `X-Request-Id` response header for log correlation.\n- `details` is present for validation failures.\n\n**Migration:** This is an additive, backward-compatible change. Existing `error.code`/`error.message`\nconsumers are unaffected. Unknown codes should be treated as generic failures.",
+    "description": "API documentation for FlowFi - Real-time payment streaming on Stellar\n\n## Performance & Caching\nThe API implements caching for frequently accessed endpoints, such as claimable amount calculations. \n- **Claimable Cache TTL**: 5 seconds\n- **Invalidation**: Automatically cleared when a withdrawal event occurs.\n\n## Sandbox Mode\n\nFlowFi API supports sandbox mode for testing without affecting production data.\n\n**Enable Sandbox Mode:**\n- Header: `X-Sandbox-Mode: true`\n- Query Parameter: `?sandbox=true`\n\n**Sandbox Features:**\n- Isolated database (separate from production)\n- All responses include `_sandbox` metadata\n- Response headers include `X-Sandbox-Mode: true`\n- Safe for testing and development\n\nSee [Sandbox Mode Documentation](../docs/SANDBOX_MODE.md) for details.\n\n## Error Envelope (v1)\n\nAll REST endpoints return a stable, versioned error envelope on failure:\n\n```json\n{\n  \"error\": {\n    \"code\": \"VALIDATION_ERROR\",\n    \"message\": \"Request validation failed\",\n    \"requestId\": \"3f1c2b9e-8a4d-4c6e-9f2a-1b7d5e0c9a83\",\n    \"version\": 1,\n    \"details\": [{ \"field\": \"recipient\", \"message\": \"must be a valid Stellar public key\" }]\n  }\n}\n```\n\n- `code` is a stable machine-readable identifier \u2014 switch on it, not on `message`.\n- `message` is always safe; internal exception text is never exposed.\n- `requestId` matches the `X-Request-Id` response header for log correlation.\n- `details` is present for validation failures.\n\n**Migration:** This is an additive, backward-compatible change. Existing `error.code`/`error.message`\nconsumers are unaffected. Unknown codes should be treated as generic failures.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/licenses/MIT"
@@ -2901,7 +3141,7 @@
     },
     "/v1/streams/simulate": {
       "post": {
-        "description": "Runs a Soroban `simulateTransaction` for the requested action and\nreturns an unsigned transaction with the ledger footprint, resource\nlimits and a padded resource fee already applied — ready for a\nbrowser wallet (Freighter, Lobstr, xBull) to sign.\n",
+        "description": "Runs a Soroban `simulateTransaction` for the requested action and\nreturns an unsigned transaction with the ledger footprint, resource\nlimits and a padded resource fee already applied \u2014 ready for a\nbrowser wallet (Freighter, Lobstr, xBull) to sign.\n",
         "parameters": [
           {
             "description": "Optional client-generated key. Retries carrying the same key and an\nidentical body replay the original response instead of re-running\nthe simulation. Reusing a key with a different body is rejected\nwith 409 `idempotency_key_reuse`.\n",
@@ -3656,6 +3896,52 @@
         "summary": "Send a test payload to a webhook",
         "tags": [
           "Webhooks"
+        ]
+      }
+    },
+    "/v1/streams/batch-read": {
+      "post": {
+        "description": "Fetches up to 50 streams in a single bounded database query, preserving\ndeduplicated caller order and returning explicit per-item status\n(`found`, `not_found`, `error`), `missingStreamIds`, `failedStreamIds`,\noptional claimable calculations, and chain freshness metadata.\n",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchStreamReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchStreamReadResponse"
+                }
+              }
+            },
+            "description": "Bounded multi-stream read result"
+          },
+          "400": {
+            "description": "Invalid streamIds or batch size exceeded (max 50)"
+          },
+          "401": {
+            "description": "Invalid, expired, or revoked API credential"
+          },
+          "403": {
+            "description": "API credential lacks `streams:read` scope"
+          },
+          "409": {
+            "description": "Requested network does not match configured indexer network"
+          },
+          "503": {
+            "description": "Indexed stream store temporarily unavailable (retryable)"
+          }
+        },
+        "summary": "Bounded multi-stream read endpoint",
+        "tags": [
+          "Streams"
         ]
       }
     }

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { redisHelper } from '../utils/redis.helper';
+import { resolveNetworkScope } from '../lib/network-scope.js';
 
 /**
  * Idempotency middleware for retryable stream commands.
@@ -70,6 +71,13 @@ export interface IdempotencyOptions {
   ttlSeconds?: number;
 }
 
+interface IdempotencyScope {
+  principal: string;
+  organizationId: string;
+  network: string;
+  operation: string;
+}
+
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalize);
@@ -90,11 +98,15 @@ function computeRequestHash(
   operation: string,
   wallet: string,
   body: unknown,
+  query: unknown,
+  scope: IdempotencyScope,
 ): string {
   const payload = JSON.stringify({
     operation,
     wallet,
+    scope,
     body: canonicalize(body ?? {}),
+    query: canonicalize(query ?? {}),
   });
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
@@ -114,20 +126,24 @@ function defaultWallet(req: Request): string | undefined {
   return candidate ? String(candidate).toLowerCase() : undefined;
 }
 
-function recordKey(key: string): string {
-  return `idempotency:record:${key}`;
+function getScopedKey(key: string, scope: IdempotencyScope): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ ...scope, key }))
+    .digest('hex');
+  return `idempotency:record:${digest}`;
 }
 
-function lockKey(key: string): string {
-  return `idempotency:lock:${key}`;
+function lockKey(scopedKey: string): string {
+  return `idempotency:lock:${scopedKey.slice('idempotency:record:'.length)}`;
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function readRecord(key: string): Promise<IdempotencyRecord | null> {
-  const raw = await redisHelper.get(recordKey(key));
+async function readRecord(scopedKey: string): Promise<IdempotencyRecord | null> {
+  const raw = await redisHelper.get(scopedKey);
   if (!raw) return null;
   try {
     return JSON.parse(raw) as IdempotencyRecord;
@@ -137,20 +153,20 @@ async function readRecord(key: string): Promise<IdempotencyRecord | null> {
 }
 
 async function writeRecord(
-  key: string,
+  scopedKey: string,
   record: IdempotencyRecord,
   ttlSeconds: number,
 ): Promise<void> {
-  await redisHelper.set(recordKey(key), JSON.stringify(record), ttlSeconds);
+  await redisHelper.set(scopedKey, JSON.stringify(record), ttlSeconds);
 }
 
-async function acquireLock(key: string): Promise<boolean> {
+async function acquireLock(scopedKey: string): Promise<boolean> {
   // SET NX semantics via the helper; returns true when acquired.
-  return redisHelper.setIfNotExists(lockKey(key), '1', LOCK_TTL_SECONDS);
+  return redisHelper.setIfNotExists(lockKey(scopedKey), '1', LOCK_TTL_SECONDS);
 }
 
-async function releaseLock(key: string): Promise<void> {
-  await redisHelper.del(lockKey(key));
+async function releaseLock(scopedKey: string): Promise<void> {
+  await redisHelper.del(lockKey(scopedKey));
 }
 
 function sendConflict(res: Response): void {
@@ -200,10 +216,25 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
       return;
     }
 
-    const requestHash = computeRequestHash(operation, wallet, req.body);
+    const user = (req as Request & { user?: { walletAddress?: string; publicKey?: string } }).user;
+    const principal = (user?.walletAddress ?? user?.publicKey ?? wallet).toLowerCase();
+    const params = req.params as Record<string, string | undefined>;
+    const query = req.query as Record<string, string | string[] | undefined>;
+    const scope: IdempotencyScope = {
+      principal,
+      organizationId: params.organizationId ?? params.token ?? '',
+      network:
+        resolveNetworkScope(req) ??
+        String(req.header('x-stellar-network') ?? query.network ?? '')
+          .trim()
+          .toLowerCase(),
+      operation,
+    };
+    const scopedKey = getScopedKey(key, scope);
+    const requestHash = computeRequestHash(operation, wallet, req.body, req.query, scope);
 
     // Fast path: a completed record already exists.
-    const existing = await readRecord(key);
+    const existing = await readRecord(scopedKey);
     if (existing) {
       if (existing.requestHash !== requestHash) {
         sendConflict(res);
@@ -214,7 +245,7 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
         return;
       }
       // In-flight: wait for the winner to finish.
-      const waited = await waitForCompletion(key, requestHash);
+      const waited = await waitForCompletion(scopedKey, requestHash);
       if (waited) {
         if (waited.requestHash !== requestHash) {
           sendConflict(res);
@@ -230,10 +261,10 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
     }
 
     // Try to become the leader for this key.
-    const acquired = await acquireLock(key);
+    const acquired = await acquireLock(scopedKey);
     if (!acquired) {
       // Another request holds the lock; wait for its result.
-      const waited = await waitForCompletion(key, requestHash);
+      const waited = await waitForCompletion(scopedKey, requestHash);
       if (waited) {
         if (waited.requestHash !== requestHash) {
           sendConflict(res);
@@ -249,9 +280,9 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
     }
 
     // Re-check after acquiring the lock (double-checked locking).
-    const rechecked = await readRecord(key);
+    const rechecked = await readRecord(scopedKey);
     if (rechecked) {
-      await releaseLock(key);
+      await releaseLock(scopedKey);
       if (rechecked.requestHash !== requestHash) {
         sendConflict(res);
         return;
@@ -271,7 +302,7 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
       operation,
       startedAt: Date.now(),
     };
-    await writeRecord(key, inFlight, ttlSeconds);
+    await writeRecord(scopedKey, inFlight, LOCK_TTL_SECONDS);
 
     // Capture the handler's response so we can persist it.
     const originalJson = res.json.bind(res);
@@ -298,27 +329,47 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
         startedAt: inFlight.startedAt,
       };
       try {
-        await writeRecord(key, completed, ttlSeconds);
+        await writeRecord(scopedKey, completed, ttlSeconds);
       } finally {
-        await releaseLock(key);
+        await releaseLock(scopedKey);
       }
     };
 
     res.json = ((body: unknown) => {
-      void persist(res.statusCode, body);
-      return originalJson(body);
+      void persist(res.statusCode, body)
+        .then(() => originalJson(body))
+        .catch(() => {
+          if (!res.headersSent) {
+            res.status(503);
+            originalJson({
+              error: 'IDEMPOTENCY_STORE_UNAVAILABLE',
+              message: 'The request result could not be safely recorded. Retry with the same Idempotency-Key.',
+            });
+          }
+        });
+      return res;
     }) as Response['json'];
 
     res.send = ((body: unknown) => {
       // Only persist JSON-ish payloads; fall back to raw body otherwise.
-      void persist(res.statusCode, body);
-      return originalSend(body);
+      void persist(res.statusCode, body)
+        .then(() => originalSend(body))
+        .catch(() => {
+          if (!res.headersSent) {
+            res.status(503);
+            originalJson({
+              error: 'IDEMPOTENCY_STORE_UNAVAILABLE',
+              message: 'The request result could not be safely recorded. Retry with the same Idempotency-Key.',
+            });
+          }
+        });
+      return res;
     }) as Response['send'];
 
     // Ensure the lock is released if the handler errors before responding.
     res.on('close', () => {
       if (!captured) {
-        void releaseLock(key);
+        void releaseLock(scopedKey);
       }
     });
 
@@ -332,12 +383,12 @@ export function idempotencyMiddleware(options: IdempotencyOptions = {}) {
  * null after the wait budget elapses.
  */
 async function waitForCompletion(
-  key: string,
+  scopedKey: string,
   requestHash: string,
 ): Promise<IdempotencyRecord | null> {
   const deadline = Date.now() + IN_FLIGHT_WAIT_MS;
   while (Date.now() < deadline) {
-    const record = await readRecord(key);
+    const record = await readRecord(scopedKey);
     if (record) {
       if (record.requestHash !== requestHash) {
         return record;

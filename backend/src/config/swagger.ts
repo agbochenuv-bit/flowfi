@@ -554,7 +554,7 @@ change between the check and submission.
         },
         ClaimableResponse: {
           type: 'object',
-          required: ['claimableAmount', 'actionable', 'calculatedAt'],
+          required: ['claimableAmount', 'actionable', 'calculatedAt', 'calculationVersion'],
           properties: {
             streamId: { type: 'integer', description: 'On-chain stream ID' },
             ratePerSecond: { type: 'string', description: 'Payment rate per second (i128 as string)' },
@@ -565,6 +565,7 @@ change between the check and submission.
             claimableAmount: { type: 'string', description: 'Amount claimable at the requested time (i128 as string)' },
             actionable: { type: 'boolean', description: 'Whether the claimable amount is positive' },
             calculatedAt: { type: 'integer', description: 'Unix timestamp of the calculation' },
+            calculationVersion: { type: 'integer', description: 'Claimable formula version, independent of the API schema version' },
             cached: { type: 'boolean', description: 'Whether the value came from cache or a fresh computation' },
             source: { type: 'string', enum: ['db', 'chain'], description: 'Where the value was computed from' },
           },
@@ -1431,13 +1432,21 @@ rely on \`error.requestId\` for correlation and \`error.details\` for structured
               type: 'array',
               items: {
                 type: 'object',
-                required: ['streamId', 'status', 'source', 'stream'],
+                required: ['streamId', 'status', 'source', 'stream', 'fieldStatuses'],
                 properties: {
                   streamId: { type: 'string' },
                   status: { type: 'string', enum: ['found', 'not_found', 'error'] },
                   source: { type: 'string', enum: ['indexer', 'chain'], nullable: true },
                   stream: { type: 'object', nullable: true, additionalProperties: true },
-                  claimable: { type: 'object', additionalProperties: true },
+                  fieldStatuses: {
+                    type: 'object',
+                    properties: {
+                      stream: { $ref: '#/components/schemas/AggregateFieldStatus' },
+                      claimable: { $ref: '#/components/schemas/AggregateFieldStatus' },
+                    },
+                    required: ['stream'],
+                  },
+                  claimable: { $ref: '#/components/schemas/ClaimableResponse' },
                   error: {
                     type: 'object',
                     properties: {
@@ -1454,7 +1463,10 @@ rely on \`error.requestId\` for correlation and \`error.details\` for structured
             failedStreamIds: { type: 'array', items: { type: 'string' } },
             meta: {
               type: 'object',
+              required: ['status', 'reasonCodes', 'recoveryHint'],
               properties: {
+                status: { $ref: '#/components/schemas/AggregateFieldState' },
+                reasonCodes: { type: 'array', items: { type: 'string' } },
                 requestedCount: { type: 'integer' },
                 uniqueCount: { type: 'integer' },
                 duplicateCount: { type: 'integer' },
@@ -1470,6 +1482,19 @@ rely on \`error.requestId\` for correlation and \`error.details\` for structured
               },
             },
             freshness: { $ref: '#/components/schemas/ChainFreshness' },
+          },
+        },
+        AggregateFieldState: {
+          type: 'string',
+          enum: ['fresh', 'stale', 'partial', 'unavailable', 'unknown'],
+        },
+        AggregateFieldStatus: {
+          type: 'object',
+          required: ['status', 'reasonCode', 'recoveryHint'],
+          properties: {
+            status: { $ref: '#/components/schemas/AggregateFieldState' },
+            reasonCode: { type: 'string', nullable: true },
+            recoveryHint: { type: 'string', nullable: true },
           },
         },
         CreateApiCredentialRequest: {

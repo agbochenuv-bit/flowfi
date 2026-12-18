@@ -5,10 +5,15 @@ import {
   type StellarNetworkId,
 } from '../lib/stellar-network.js';
 import {
+  CLAIMABLE_CALCULATION_VERSION,
   claimableAmountService,
   type ClaimableAmountResult,
 } from './claimable.service.js';
-import { getStreamFromChain, isStale } from './sorobanService.js';
+import {
+  getClaimableFromChain,
+  getStreamFromChain,
+  isStale,
+} from './sorobanService.js';
 import {
   getChainFreshnessMetadata,
   type ChainFreshnessMetadata,
@@ -71,16 +76,35 @@ export interface BatchStreamItemError {
   retryable: boolean;
 }
 
+export type AggregateFieldState =
+  | 'fresh'
+  | 'stale'
+  | 'partial'
+  | 'unavailable'
+  | 'unknown';
+
+export interface AggregateFieldStatus {
+  status: AggregateFieldState;
+  reasonCode: string | null;
+  recoveryHint: string | null;
+}
+
 export interface BatchStreamItem {
   streamId: string;
   status: 'found' | 'not_found' | 'error';
   source: 'indexer' | 'chain' | null;
   stream: Record<string, unknown> | null;
+  fieldStatuses: {
+    stream: AggregateFieldStatus;
+    claimable?: AggregateFieldStatus;
+  };
   claimable?: ClaimableAmountResult | undefined;
   error?: BatchStreamItemError | undefined;
 }
 
 export interface BatchStreamReadMeta {
+  status: AggregateFieldState;
+  reasonCodes: string[];
   requestedCount: number;
   uniqueCount: number;
   duplicateCount: number;
@@ -296,6 +320,58 @@ function serializeRecord(row: unknown): Record<string, unknown> {
   ) as Record<string, unknown>;
 }
 
+class ClaimableReadError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly recoveryHint: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+  }
+}
+
+async function calculateBatchClaimable(
+  streamId: bigint,
+  stream: Record<string, unknown>,
+  source: 'indexer' | 'chain',
+  at?: number,
+): Promise<ClaimableAmountResult> {
+  if (source === 'chain') {
+    if (at !== undefined) {
+      throw new ClaimableReadError(
+        'CLAIMABLE_AT_UNSUPPORTED_ON_CHAIN',
+        'A historical claimable timestamp cannot be evaluated from the live chain fallback.',
+        'Retry without `at` for a live value, or use a ledger-consistent snapshot for a historical calculation.',
+        false,
+      );
+    }
+
+    const claimableAmount = await getClaimableFromChain(streamId);
+    if (claimableAmount === null) {
+      throw new ClaimableReadError(
+        'CLAIMABLE_RPC_UNAVAILABLE',
+        'The live chain claimable value could not be retrieved.',
+        'Retry after checking Soroban RPC availability.',
+        true,
+      );
+    }
+    return {
+      streamId,
+      claimableAmount,
+      actionable: BigInt(claimableAmount) > 0n,
+      calculatedAt: Math.floor(Date.now() / 1000),
+      calculationVersion: CLAIMABLE_CALCULATION_VERSION,
+      cached: false,
+    };
+  }
+
+  return claimableAmountService.getClaimableAmount(
+    stream as Parameters<typeof claimableAmountService.getClaimableAmount>[0],
+    at,
+  );
+}
+
 interface StreamRowLike {
   streamId: bigint | number | string;
   tokenAddress?: string;
@@ -377,6 +453,62 @@ export async function executeBatchStreamRead(
                 ...chainStream,
                 source: 'chain',
               });
+              let claimable: ClaimableAmountResult | undefined;
+              if (input.includeClaimable) {
+                try {
+                  claimable = await calculateBatchClaimable(
+                    streamId,
+                    serialized,
+                    'chain',
+                    input.at,
+                  );
+                } catch (err) {
+                  logger.warn(
+                    `[StreamReadService] Claimable computation failed for chain stream ${idKey}:`,
+                    err,
+                  );
+                  chainCount += 1;
+                  failedStreamIds.push(idKey);
+                  streams.push(serialized);
+                  items.push({
+                    streamId: idKey,
+                    status: 'error',
+                    source: 'chain',
+                    stream: serialized,
+                    fieldStatuses: {
+                      stream: {
+                        status: 'fresh',
+                        reasonCode: null,
+                        recoveryHint: null,
+                      },
+                      claimable: {
+                        status: 'unavailable',
+                        reasonCode:
+                          err instanceof ClaimableReadError
+                            ? err.code
+                            : 'CLAIMABLE_CALCULATION_FAILED',
+                        recoveryHint:
+                          err instanceof ClaimableReadError
+                            ? err.recoveryHint
+                            : 'Retry the claimable calculation after verifying the stream state.',
+                      },
+                    },
+                    error: {
+                      code:
+                        err instanceof ClaimableReadError
+                          ? err.code
+                          : 'CLAIMABLE_CALCULATION_FAILED',
+                      message:
+                        err instanceof ClaimableReadError
+                          ? err.message
+                          : 'Unable to calculate claimable amount for this stream.',
+                      retryable:
+                        err instanceof ClaimableReadError ? err.retryable : false,
+                    },
+                  });
+                  continue;
+                }
+              }
               chainCount += 1;
               streams.push(serialized);
               items.push({
@@ -384,6 +516,23 @@ export async function executeBatchStreamRead(
                 status: 'found',
                 source: 'chain',
                 stream: serialized,
+                fieldStatuses: {
+                  stream: {
+                    status: 'fresh',
+                    reasonCode: null,
+                    recoveryHint: null,
+                  },
+                  ...(input.includeClaimable
+                    ? {
+                        claimable: {
+                          status: 'fresh' as const,
+                          reasonCode: null,
+                          recoveryHint: null,
+                        },
+                      }
+                    : {}),
+                },
+                ...(claimable !== undefined ? { claimable } : {}),
               });
               continue;
             }
@@ -398,6 +547,13 @@ export async function executeBatchStreamRead(
               status: 'error',
               source: null,
               stream: null,
+              fieldStatuses: {
+                stream: {
+                  status: 'unavailable',
+                  reasonCode: 'RPC_FALLBACK_FAILED',
+                  recoveryHint: 'Retry the stream read after checking Soroban RPC availability.',
+                },
+              },
               error: {
                 code: 'RPC_FALLBACK_FAILED',
                 message: 'Live RPC fallback failed for this stream.',
@@ -417,6 +573,15 @@ export async function executeBatchStreamRead(
         status: 'not_found',
         source: null,
         stream: null,
+        fieldStatuses: {
+          stream: {
+            status: 'unavailable',
+            reasonCode: rpcFallbackCapped ? 'RPC_FALLBACK_CAPPED' : 'STREAM_NOT_FOUND',
+            recoveryHint: rpcFallbackCapped
+              ? `Retry this stream individually; the batch RPC fallback limit is ${MAX_BATCH_RPC_FALLBACKS}.`
+              : 'If the stream was recently created, retry after indexer ingestion or enable RPC fallback.',
+          },
+        },
       });
       continue;
     }
@@ -460,11 +625,30 @@ export async function executeBatchStreamRead(
       }
     }
 
+    const streamFieldStatus: AggregateFieldStatus =
+      source === 'chain'
+        ? { status: 'fresh', reasonCode: null, recoveryHint: null }
+        : rowUpdatedAt && isStale(rowUpdatedAt)
+          ? {
+              status: 'stale',
+              reasonCode: 'INDEXER_DATA_STALE',
+              recoveryHint: 'Retry with RPC fallback enabled or verify the stream directly on Stellar RPC.',
+            }
+          : rowUpdatedAt
+            ? { status: 'fresh', reasonCode: null, recoveryHint: null }
+            : {
+                status: 'unknown',
+                reasonCode: 'INDEXER_FRESHNESS_UNKNOWN',
+                recoveryHint: 'Check the chain freshness endpoint before acting on this stream.',
+              };
+
     let claimable: ClaimableAmountResult | undefined;
     if (input.includeClaimable) {
       try {
-        claimable = claimableAmountService.getClaimableAmount(
-          row as Parameters<typeof claimableAmountService.getClaimableAmount>[0],
+        claimable = await calculateBatchClaimable(
+          streamId,
+          effectiveRow,
+          source,
           input.at,
         );
       } catch (err) {
@@ -478,10 +662,34 @@ export async function executeBatchStreamRead(
           status: 'error',
           source,
           stream: effectiveRow,
+          fieldStatuses: {
+            stream: streamFieldStatus,
+            ...(input.includeClaimable
+              ? {
+                  claimable: {
+                    status: 'unavailable' as const,
+                    reasonCode:
+                      err instanceof ClaimableReadError
+                        ? err.code
+                        : 'CLAIMABLE_CALCULATION_FAILED',
+                    recoveryHint:
+                      err instanceof ClaimableReadError
+                        ? err.recoveryHint
+                        : 'Retry the claimable calculation after verifying the stream state.',
+                  },
+                }
+              : {}),
+          },
           error: {
-            code: 'CLAIMABLE_CALCULATION_FAILED',
-            message: 'Unable to calculate claimable amount for this stream.',
-            retryable: false,
+            code:
+              err instanceof ClaimableReadError
+                ? err.code
+                : 'CLAIMABLE_CALCULATION_FAILED',
+            message:
+              err instanceof ClaimableReadError
+                ? err.message
+                : 'Unable to calculate claimable amount for this stream.',
+            retryable: err instanceof ClaimableReadError ? err.retryable : false,
           },
         });
         continue;
@@ -500,6 +708,19 @@ export async function executeBatchStreamRead(
       status: 'found',
       source,
       stream: effectiveRow,
+      fieldStatuses: {
+        stream: streamFieldStatus,
+        ...(input.includeClaimable
+          ? {
+              claimable: {
+                ...streamFieldStatus,
+                ...(streamFieldStatus.status === 'stale'
+                  ? { reasonCode: 'CLAIMABLE_FROM_STALE_INDEXER' }
+                  : {}),
+              },
+            }
+          : {}),
+      },
       ...(claimable !== undefined ? { claimable } : {}),
     });
   }
@@ -519,6 +740,37 @@ export async function executeBatchStreamRead(
   const missingCount = missingStreamIds.length;
   const failedCount = failedStreamIds.length;
   const partial = missingCount > 0 || failedCount > 0;
+  const fieldStatuses = items.flatMap((item) =>
+    Object.values(item.fieldStatuses),
+  );
+  const hasStaleField = fieldStatuses.some((field) => field.status === 'stale');
+  const hasUnknownField = fieldStatuses.some((field) => field.status === 'unknown');
+  const status: AggregateFieldState =
+    foundCount === 0
+      ? 'unavailable'
+      : partial
+        ? 'partial'
+        : hasStaleField || freshness.freshness === 'stale'
+          ? 'stale'
+          : hasUnknownField ||
+              freshness.freshness === 'unknown' ||
+              freshness.freshness === 'degraded'
+            ? 'unknown'
+            : 'fresh';
+  const reasonCodes: string[] = [];
+  const addReasonCode = (code: string): void => {
+    if (!reasonCodes.includes(code)) reasonCodes.push(code);
+  };
+  for (const field of fieldStatuses) {
+    if (field.reasonCode) addReasonCode(field.reasonCode);
+  }
+  if (missingCount > 0) addReasonCode('STREAMS_MISSING');
+  if (failedCount > 0) addReasonCode('STREAM_ITEMS_FAILED');
+  if (rpcFallbackCapped) addReasonCode('RPC_FALLBACK_CAPPED');
+  if (freshness.freshness === 'stale') addReasonCode('CHAIN_DATA_STALE');
+  if (freshness.freshness === 'degraded' || freshness.freshness === 'unknown') {
+    addReasonCode('CHAIN_FRESHNESS_UNAVAILABLE');
+  }
 
   let recoveryHint: string | null = null;
   if (failedCount > 0) {
@@ -529,6 +781,8 @@ export async function executeBatchStreamRead(
   } else if (missingCount > 0) {
     recoveryHint =
       'Some requested streamIds were not found in the indexer. If recently created on-chain, retry after ledger ingestion or enable allowRpcFallback.';
+  } else if (freshness.recoveryHint) {
+    recoveryHint = freshness.recoveryHint;
   }
 
   return {
@@ -537,6 +791,8 @@ export async function executeBatchStreamRead(
     missingStreamIds,
     failedStreamIds,
     meta: {
+      status,
+      reasonCodes,
       requestedCount: input.requestedCount,
       uniqueCount: input.uniqueStreamIds.length,
       duplicateCount: input.duplicateCount,

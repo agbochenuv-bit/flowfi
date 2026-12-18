@@ -569,6 +569,35 @@ representative dataset. Summary:
 
 ## 3. Admin replay: preview and execution
 
+### Event schema activation ranges
+
+Each enabled contract configuration stores an ordered `eventSchemaRanges`
+partition beginning at `startLedger`. Ranges use inclusive ledger boundaries;
+all ranges must be contiguous and non-overlapping, supported schema versions
+must be used, and the final range must have `toLedger: null`. Invalid ranges
+are rejected before the configuration is written. When omitted, the
+configuration creates one open-ended range using `eventSchemaVersion`.
+
+Example configuration for a deployment upgraded at ledger 900000:
+
+```json
+{
+  "startLedger": 800000,
+  "eventSchemaVersion": 2,
+  "eventSchemaRanges": [
+    { "fromLedger": 800000, "toLedger": 899999, "eventSchemaVersion": 1 },
+    { "fromLedger": 900000, "toLedger": null, "eventSchemaVersion": 2 }
+  ]
+}
+```
+
+The worker selects the decoder from the range covering each event's ledger
+and persists that selected version with the event. Replay previews and
+execution reports list the distinct decoder versions already stored in the
+replay range. The additive migration creates/updates the per-contract config
+table and adds decoder provenance columns without changing existing event
+payloads; legacy single-contract polling continues to use schema version 1.
+
 ### Contract
 
 Replay is exposed under the existing admin replay controls. Two operations:

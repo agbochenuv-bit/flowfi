@@ -310,6 +310,73 @@ The API version middleware automatically:
 - Returns 400 for unsupported versions
 - Sets default version if none specified
 
+## Derived Financial Calculation Versions
+
+Derived financial values expose a `calculationVersion` independently of the
+HTTP API and response-schema versions. For example, claimable stream amounts
+include the version of the formula used to compute them. A formula change that
+does not alter the response shape increments this value and the associated
+calculation-cache namespace; it does not require an API version bump.
+
+Consumers that persist derived values MUST store the calculation version
+alongside the value. They should compare versions before combining historical
+values with newly calculated values and re-fetch or recompute when the version
+changes. Previous versions remain interpretable as values produced under the
+documented formula at that version; a version is never silently reassigned to
+a different formula.
+
+Claimable calculation version `1` uses the overflow-safe contract-aligned
+formula: elapsed time is clamped at zero, current pause time is excluded,
+streamed value is elapsed time multiplied by the per-second rate, remaining
+funds are deposited minus withdrawn, and the result is capped at remaining
+funds (or remaining funds on multiplication overflow). Inactive streams
+return zero actionable claimable. Future formula changes must publish the
+previous and new formula definitions before incrementing the version.
+
+## Aggregate Read Status and Recovery
+
+Batch stream reads expose a status for each returned field and an aggregate
+status under `meta.status`. The stable status values are `fresh`, `stale`,
+`partial`, `unavailable`, and `unknown`. A `reasonCode` identifies the
+machine-readable cause; `recoveryHint` provides safe next steps without
+including internal dependency details.
+
+```json
+{
+  "fieldStatuses": {
+    "stream": {
+      "status": "fresh",
+      "reasonCode": null,
+      "recoveryHint": null
+    },
+    "claimable": {
+      "status": "stale",
+      "reasonCode": "CLAIMABLE_FROM_STALE_INDEXER",
+      "recoveryHint": "Refresh the chain freshness endpoint before acting."
+    }
+  },
+  "meta": {
+    "status": "partial",
+    "reasonCodes": ["STREAMS_MISSING", "CHAIN_DATA_STALE"],
+    "recoveryHint": "Retry missing IDs after ledger ingestion or enable RPC fallback."
+  }
+}
+```
+
+Reason codes are stable within the API major version. Clients must treat an
+unknown code as a generic degraded result, avoid presenting partial or stale
+financial data as canonical, and use the field-level recovery hint when
+available. Authorization failures remain ordinary HTTP authorization errors
+and are not represented as a successful partial read.
+
+The current codes include `STREAMS_MISSING`, `STREAM_ITEMS_FAILED`,
+`RPC_FALLBACK_CAPPED`, `RPC_FALLBACK_FAILED`, `STREAM_NOT_FOUND`,
+`INDEXER_DATA_STALE`, `INDEXER_FRESHNESS_UNKNOWN`,
+`CLAIMABLE_FROM_STALE_INDEXER`, `CLAIMABLE_CALCULATION_FAILED`,
+`CLAIMABLE_RPC_UNAVAILABLE`, `CLAIMABLE_AT_UNSUPPORTED_ON_CHAIN`,
+`CHAIN_DATA_STALE`, and `CHAIN_FRESHNESS_UNAVAILABLE`. New codes may be added
+without changing the meaning of existing codes.
+
 ## Event Schema Versioning
 
 Stream event schemas are published as machine-readable JSON Schema artifacts so downstream consumers can validate payloads and plan compatible upgrades. Event schemas are **versioned independently from package releases** — a schema version bump does not require (and is not tied to) an npm/package version bump.

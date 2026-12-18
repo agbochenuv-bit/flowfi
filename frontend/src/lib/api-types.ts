@@ -106,6 +106,85 @@ export interface BackendStream
 }
 
 // ---------------------------------------------------------------------------
+// Aggregate stream reads
+// ---------------------------------------------------------------------------
+
+export type AggregateFieldState =
+  | "fresh"
+  | "stale"
+  | "partial"
+  | "unavailable"
+  | "unknown";
+
+export interface AggregateFieldStatus {
+  status: AggregateFieldState;
+  reasonCode: string | null;
+  recoveryHint: string | null;
+}
+
+export interface BatchStreamReadItem {
+  streamId: string;
+  status: "found" | "not_found" | "error";
+  source: "indexer" | "chain" | null;
+  stream: Record<string, unknown> | null;
+  fieldStatuses: {
+    stream: AggregateFieldStatus;
+    claimable?: AggregateFieldStatus;
+  };
+  claimable?: components["schemas"]["ClaimableResponse"];
+  error?: {
+    code: string;
+    message: string;
+    retryable: boolean;
+  };
+}
+
+export interface BatchStreamReadMeta {
+  status: AggregateFieldState;
+  reasonCodes: string[];
+  requestedCount: number;
+  uniqueCount: number;
+  duplicateCount: number;
+  foundCount: number;
+  missingCount: number;
+  failedCount: number;
+  maxBatchSize: number;
+  rpcFallbacksUsed: number;
+  rpcFallbackCap: number;
+  rpcFallbackCapped: boolean;
+  partial: boolean;
+  recoveryHint: string | null;
+}
+
+export interface BatchStreamReadFreshness {
+  network: string;
+  source: "indexer" | "chain" | "hybrid" | "unknown";
+  freshness: "fresh" | "stale" | "degraded" | "unknown";
+  stale: boolean;
+  finality: "finalized" | "indexed_unverified" | "pending" | "stale" | "unknown";
+  indexedLedger: number | null;
+  verifiedCheckpointLedger: number | null;
+  networkLedger: number | null;
+  ledgerLag: number | null;
+  indexedAt: string | null;
+  ageSeconds: number | null;
+  staleThresholdSeconds: number;
+  maxLedgerLag: number;
+  evaluatedAt: string;
+  degradedReason: string | null;
+  recoveryHint: string | null;
+}
+
+export interface BatchStreamReadResponse {
+  items: BatchStreamReadItem[];
+  streams: Array<Record<string, unknown>>;
+  missingStreamIds: string[];
+  failedStreamIds: string[];
+  meta: BatchStreamReadMeta;
+  freshness: BatchStreamReadFreshness;
+}
+
+// ---------------------------------------------------------------------------
 // Recurring payment schedules
 // ---------------------------------------------------------------------------
 

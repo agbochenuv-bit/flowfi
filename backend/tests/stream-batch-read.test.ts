@@ -3,8 +3,13 @@ import express, { type Request, type Response } from 'express';
 import request from 'supertest';
 import { Keypair } from '@stellar/stellar-sdk';
 
-const { prismaMock, getStreamFromChainMock, isStaleMock, getClaimableMock } =
-  vi.hoisted(() => ({
+const {
+  prismaMock,
+  getStreamFromChainMock,
+  getClaimableFromChainMock,
+  isStaleMock,
+  getClaimableMock,
+} = vi.hoisted(() => ({
     prismaMock: {
       stream: {
         findMany: vi.fn(),
@@ -17,6 +22,7 @@ const { prismaMock, getStreamFromChainMock, isStaleMock, getClaimableMock } =
       },
     },
     getStreamFromChainMock: vi.fn(),
+    getClaimableFromChainMock: vi.fn(),
     isStaleMock: vi.fn(),
     getClaimableMock: vi.fn(),
   }));
@@ -28,11 +34,13 @@ vi.mock('../src/lib/prisma.js', () => ({
 
 vi.mock('../src/services/sorobanService.js', () => ({
   getStreamFromChain: getStreamFromChainMock,
+  getClaimableFromChain: getClaimableFromChainMock,
   isStale: isStaleMock,
   getLatestLedger: vi.fn().mockResolvedValue(1000),
 }));
 
 vi.mock('../src/services/claimable.service.js', () => ({
+  CLAIMABLE_CALCULATION_VERSION: 1,
   claimableAmountService: {
     getClaimableAmount: getClaimableMock,
   },
@@ -131,6 +139,7 @@ describe('Bounded multi-stream read endpoint (#229)', () => {
     __apiCredentialTestUtils.clearAll();
     isStaleMock.mockReturnValue(false);
     getStreamFromChainMock.mockResolvedValue(null);
+    getClaimableFromChainMock.mockResolvedValue(null);
     prismaMock.indexerState.findUnique.mockResolvedValue({
       id: 'singleton',
       lastLedger: 500,
@@ -181,6 +190,62 @@ describe('Bounded multi-stream read endpoint (#229)', () => {
       failedCount: 0,
       maxBatchSize: MAX_BATCH_READ_STREAM_IDS,
       partial: true,
+    });
+
+    it('marks stale fields in both per-item and aggregate read status', async () => {
+      prismaMock.stream.findMany.mockResolvedValue([makeDbStream(7n)]);
+      isStaleMock.mockReturnValue(true);
+      getClaimableMock.mockReturnValue({
+        streamId: 7n,
+        claimableAmount: '250',
+        actionable: true,
+        calculatedAt: 1700000100,
+        calculationVersion: 1,
+        cached: false,
+      });
+
+      const res = await request(app)
+        .post('/v1/streams/batch-read')
+        .send({ streamIds: ['7'], includeClaimable: true });
+
+      expect(res.status).toBe(200);
+      expect(res.body.items[0].fieldStatuses).toMatchObject({
+        stream: { status: 'stale', reasonCode: 'INDEXER_DATA_STALE' },
+        claimable: { status: 'stale', reasonCode: 'CLAIMABLE_FROM_STALE_INDEXER' },
+      });
+      expect(res.body.meta.status).toBe('stale');
+      expect(res.body.meta.reasonCodes).toEqual(
+        expect.arrayContaining(['INDEXER_DATA_STALE', 'CLAIMABLE_FROM_STALE_INDEXER']),
+      );
+    });
+
+    it('reads claimable from chain for a live RPC fallback', async () => {
+      prismaMock.stream.findMany.mockResolvedValue([]);
+      getStreamFromChainMock.mockResolvedValueOnce({
+        streamId: 8n,
+        sender: 'GSENDER',
+        recipient: 'GREC',
+        tokenAddress: 'CTOKEN',
+        ratePerSecond: '10',
+        depositedAmount: '100',
+        withdrawnAmount: '0',
+        startTime: 1700000000,
+        isActive: true,
+      });
+      getClaimableFromChainMock.mockResolvedValueOnce('75');
+
+      const res = await request(app)
+        .post('/v1/streams/batch-read')
+        .send({ streamIds: ['8'], includeClaimable: true, allowRpcFallback: true });
+
+      expect(res.status).toBe(200);
+      expect(res.body.items[0].claimable).toMatchObject({
+        claimableAmount: '75',
+        calculationVersion: 1,
+        cached: false,
+      });
+      expect(res.body.items[0].fieldStatuses.claimable.status).toBe('fresh');
+      expect(getClaimableFromChainMock).toHaveBeenCalledWith(8n);
     });
     expect(res.body.freshness.finality).toBe('finalized');
     expect(res.headers['x-chain-freshness']).toBe('fresh');
