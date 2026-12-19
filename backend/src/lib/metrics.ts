@@ -69,6 +69,13 @@ export const indexerLagLedgers = new Gauge({
   registers: [registry],
 });
 
+export const indexerConfigQueueLag = new Gauge({
+  name: 'flowfi_indexer_config_queue_lag_ms',
+  help: 'Most recent wait before a contract configuration poll request started',
+  labelNames: ['config_key'] as const,
+  registers: [registry],
+});
+
 export const indexerPollsTotal = new Counter({
   name: 'flowfi_indexer_polls_total',
   help: 'Indexer poll cycles by outcome',

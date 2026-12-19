@@ -3,10 +3,15 @@ import { hostname } from "os";
 import { rpc, xdr, StrKey } from "@stellar/stellar-sdk";
 import { prisma } from "../lib/prisma.js";
 import { recordAuditEvent } from "../services/audit.service.js";
-import { INDEXER_STATE_ID, ensureIndexerState } from "../lib/indexer-state.js";
+import {
+  INDEXER_STATE_ID,
+  ensureIndexerState,
+  writeCursorWithFence,
+} from "../lib/indexer-state.js";
 import {
   loadEnabledIndexerConfigs,
   advanceIndexerConfigCursor,
+  updateIndexerConfigLatestLedger,
   type IndexerContractConfig,
 } from "../lib/indexer-config.js";
 import { sseService } from "../services/sse.service.js";
@@ -18,6 +23,7 @@ import {
 import {
   indexerEventsProcessedTotal,
   indexerPollsTotal,
+  indexerConfigQueueLag,
   recordRpcRequest,
   recordIndexerLag,
   recordIndexerEventsPerLedger,
@@ -32,7 +38,6 @@ import {
   renewIndexerLease,
   releaseIndexerLease,
   isLeaseHeld,
-  getHeldFencingToken,
   type IndexerLease,
 } from "../lib/indexer-lease.js";
 import { withSpan } from "../lib/tracing.js";
@@ -172,6 +177,10 @@ export class SorobanEventWorker {
   private readonly batchMaxDurationMs: number;
   /** Max attempts for a batch transaction before falling back to per-event. */
   private readonly batchMaxAttempts: number;
+  /** Maximum concurrent configurations sharing the global RPC/DB pool. */
+  private readonly maxConcurrentConfigs: number;
+  /** Maximum getEvents requests this worker may issue in one poll cycle. */
+  private readonly maxRequestsPerCycle: number;
 
   private isRunning = false;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -193,6 +202,8 @@ export class SorobanEventWorker {
   private activeBatch: Promise<void> | null = null;
   /** Promise chain that serializes all `fetchAndProcessEvents` invocations. */
   private batchMutex: Promise<void> = Promise.resolve();
+  /** Starting position for round-robin scheduling when a cycle is budget-capped. */
+  private nextConfigOffset = 0;
 
   /** Lifetime count of events that processed without throwing. */
   private eventsProcessed = 0;
@@ -258,6 +269,23 @@ export class SorobanEventWorker {
         10,
       ) || EVENT_BATCH_MAX_ATTEMPTS_DEFAULT,
     );
+    this.maxConcurrentConfigs = this.readPositiveInteger(
+      process.env.INDEXER_MAX_CONCURRENT_CONFIGS,
+      4,
+    );
+    this.maxRequestsPerCycle = this.readPositiveInteger(
+      process.env.INDEXER_MAX_REQUESTS_PER_CYCLE,
+      100,
+    );
+  }
+
+  private readPositiveInteger(value: string | undefined, fallback: number): number {
+    if (value === undefined) return fallback;
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new Error('Indexer concurrency and request budgets must be positive integers.');
+    }
+    return parsed;
   }
 
   /** Stable owner identity used for lease acquisition (exposed for tests). */
@@ -700,19 +728,14 @@ export class SorobanEventWorker {
       return;
     }
 
-    for (const config of configs) {
-      // Never advance a cursor without the lease; a concurrent takeover may
-      // have happened while earlier configs were processed.
-      if (!this.leaseHeld || this.fencingToken === null) {
-        logger.warn(
-          "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
-        );
-        return;
-      }
+    await this.runConfigsFairly(configs, fencingToken);
+  }
 
-      // Skip configs whose network identity does not match this worker's
-      // configured network. Indexing a contract on a different network would
-      // corrupt cursors and event schemas.
+  private async runConfigsFairly(
+    configs: IndexerContractConfig[],
+    fencingToken: number,
+  ): Promise<void> {
+    const eligible = configs.filter((config) => {
       if (
         config.networkPassphrase &&
         config.networkPassphrase !== this.networkPassphrase
@@ -721,19 +744,52 @@ export class SorobanEventWorker {
           `[SorobanWorker] Skipping config ${config.configKey} — network ` +
             `passphrase mismatch (config=${config.networkPassphrase}).`,
         );
-        continue;
+        return false;
       }
+      return true;
+    });
+    const count = Math.min(eligible.length, this.maxRequestsPerCycle);
+    if (count === 0) return;
 
-      try {
-        await this.runConfigPollCycle(config, fencingToken);
-      } catch (err) {
-        // A failure on one config must not stall the others.
-        logger.error(
-          `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
-          err,
+    const start = this.nextConfigOffset % eligible.length;
+    const queue = Array.from({ length: count }, (_, index) =>
+      eligible[(start + index) % eligible.length]!,
+    );
+    this.nextConfigOffset = (start + count) % eligible.length;
+    const queuedAt = Date.now();
+    let next = 0;
+
+    const pollNext = async (): Promise<void> => {
+      while (next < queue.length) {
+        if (!this.leaseHeld || this.fencingToken !== fencingToken) {
+          logger.warn(
+            "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
+          );
+          return;
+        }
+
+        const config = queue[next++]!;
+        indexerConfigQueueLag.set(
+          { config_key: config.configKey },
+          Date.now() - queuedAt,
         );
+        try {
+          await this.runConfigPollCycle(config, fencingToken);
+        } catch (err) {
+          logger.error(
+            `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
+            err,
+          );
+        }
       }
-    }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(this.maxConcurrentConfigs, queue.length) },
+        () => pollNext(),
+      ),
+    );
   }
 
   /**
@@ -780,6 +836,20 @@ export class SorobanEventWorker {
     }
 
     const networkLedger = response.latestLedger ?? 0;
+    const leaseStillHeld =
+      response.latestLedger === undefined
+        ? await isLeaseHeld(this.ownerId, fencingToken)
+        : await updateIndexerConfigLatestLedger(
+            config.contractAddress,
+            config.networkPassphrase,
+            networkLedger,
+            this.ownerId,
+            fencingToken,
+          );
+    if (!leaseStillHeld) {
+      this.handleLeaseLoss('fenced config status update');
+      return;
+    }
     recordIndexerLag(Math.max(0, networkLedger - config.lastLedger));
 
     if (response.events.length === 0) {
@@ -926,11 +996,13 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await advanceIndexerConfigCursor(configKey, lastLedger, lastCursor);
-    return true;
+    return advanceIndexerConfigCursor(
+      configKey,
+      lastLedger,
+      lastCursor,
+      this.ownerId,
+      fencingToken,
+    );
   }
 
   /**
@@ -1267,19 +1339,8 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await prisma.indexerState.upsert({
-      where: { id: INDEXER_STATE_ID },
-      create: {
-        id: INDEXER_STATE_ID,
-        lastLedger,
-        lastCursor,
-      },
-      update: { lastLedger, lastCursor },
-    });
-    return true;
+    const result = await writeCursorWithFence(fencingToken, lastLedger, lastCursor);
+    return result.written;
   }
 
   /**

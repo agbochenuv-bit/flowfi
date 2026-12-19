@@ -266,11 +266,14 @@ export async function writeCursorWithFence(
   lastCursor: string | null,
 ): Promise<WriteCursorResult> {
   const updated = await prisma.$executeRaw`
-    UPDATE "indexer_state"
-    SET "last_ledger" = ${lastLedger},
-        "last_cursor" = ${lastCursor}
+    UPDATE "IndexerState"
+    SET "lastLedger" = ${lastLedger},
+        "lastCursor" = ${lastCursor},
+        "version" = "version" + 1,
+        "updatedAt" = CURRENT_TIMESTAMP
     WHERE "id" = ${INDEXER_STATE_ID}
-      AND "lease_token" = ${fencingToken}
+      AND "leaseToken" = ${fencingToken}
+      AND "leaseExpiresAt" > CURRENT_TIMESTAMP
   `;
 
   if (updated === 1) {

@@ -11,11 +11,15 @@ import {
   purgeExpiredAlertHistory,
   purgeExpiredWebhookDeliveries,
 } from "../services/webhook.service.js";
+import { ArchiveService } from "../services/archive.service.js";
+import { prisma } from "../lib/prisma.js";
 import logger from "../logger.js";
 
 let runwayWorkerTimer: NodeJS.Timeout | null = null;
 let webhookRetentionTimer: NodeJS.Timeout | null = null;
+let eventArchiveTimer: NodeJS.Timeout | null = null;
 const WEBHOOK_RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+const EVENT_ARCHIVE_INTERVAL_MS = 60 * 60 * 1000;
 
 // Shared shutdown signal. Aborted on SIGTERM/SIGINT so long-running workers
 // can stop acquiring new work and abandon in-flight batches safely.
@@ -66,6 +70,20 @@ async function runWebhookRetention(): Promise<void> {
   }
 }
 
+async function runEventArchival(): Promise<void> {
+  if (shutdownController.signal.aborted) return;
+  try {
+    const result = await new ArchiveService(prisma).runArchival();
+    if (result) {
+      logger.info(
+        `[EventRetention] Archived ${result.archivedCount} events through ledger ${result.toLedger} (batch=${result.batchId})`,
+      );
+    }
+  } catch (error) {
+    logger.error("[EventRetention] Archival batch failed", error);
+  }
+}
+
 export async function startWorkers(): Promise<void> {
   logger.info("[Workers] Starting background workers...");
   installSignalHandlers();
@@ -81,6 +99,11 @@ export async function startWorkers(): Promise<void> {
   webhookRetentionTimer = setInterval(
     () => void runWebhookRetention(),
     WEBHOOK_RETENTION_INTERVAL_MS,
+  );
+  void runEventArchival();
+  eventArchiveTimer = setInterval(
+    () => void runEventArchival(),
+    EVENT_ARCHIVE_INTERVAL_MS,
   );
 }
 
@@ -112,5 +135,11 @@ export async function stopWorkers(): Promise<void> {
     clearInterval(webhookRetentionTimer);
     webhookRetentionTimer = null;
     logger.info("[Workers] Webhook retention worker stopped");
+  }
+
+  if (eventArchiveTimer) {
+    clearInterval(eventArchiveTimer);
+    eventArchiveTimer = null;
+    logger.info("[Workers] Event archival worker stopped");
   }
 }

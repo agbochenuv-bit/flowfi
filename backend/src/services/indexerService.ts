@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { rpc, xdr, Contract } from '@stellar/stellar-sdk';
 import { prisma } from '../lib/prisma.js';
+import { ArchiveService } from './archive.service.js';
 import { INDEXER_STATE_ID } from '../lib/indexer-state.js';
 import {
   contractIndexerStateId,
@@ -193,12 +194,27 @@ export async function replayFromLedger(
   customRequestId?: string,
 ): Promise<string> {
   const requestId = customRequestId || requestContext.getStore()?.requestId || randomUUID();
-  await requestContext.run({ requestId }, async () => {
-    await resetIndexer(fromLedger);
-    // Kick off an immediate poll cycle without waiting for the next interval.
-    await sorobanEventWorker.triggerPoll(requestId);
-    logger.info(`[IndexerService] Replay triggered from ledger ${fromLedger}`);
+  const state = await prisma.indexerState.findUnique({
+    where: { id: INDEXER_STATE_ID },
+    select: { lastLedger: true },
   });
+  const archiveService = new ArchiveService(prisma);
+  const retentionLockId = await archiveService.protectRange({
+    fromLedger,
+    toLedger: Math.max(fromLedger, state?.lastLedger ?? fromLedger),
+    scopeType: 'REPLAY',
+    scopeId: requestId,
+  });
+  try {
+    await requestContext.run({ requestId }, async () => {
+      await resetIndexer(fromLedger);
+      // Kick off an immediate poll cycle without waiting for the next interval.
+      await sorobanEventWorker.triggerPoll(requestId);
+      logger.info(`[IndexerService] Replay triggered from ledger ${fromLedger}`);
+    });
+  } finally {
+    await archiveService.releaseRangeLock(retentionLockId);
+  }
   return requestId;
 }
 

@@ -1,47 +1,19 @@
-import { createHash } from 'crypto';
-import { PrismaClient, Prisma } from '@prisma/client';
-
-/**
- * Archive service for StreamEvent archival.
- *
- * Retention is configurable via:
- *   - EVENT_ARCHIVE_RETENTION_LEDGERS (preferred; ledger-based boundary)
- *   - EVENT_ARCHIVE_RETENTION_DAYS    (fallback; time-based boundary)
- *
- * Archival moves StreamEvents older than the retention boundary into
- * StreamEventArchive inside a single transaction and records an ArchiveBatch
- * with a deterministic integrity hash (sha256 over ordered event fields).
- *
- * ---------------------------------------------------------------------------
- * SAFE RESTORE PROCEDURE
- * ---------------------------------------------------------------------------
- * restoreArchiveBatch(id) re-inserts archived events into the hot table
- * idempotently (upsert on primary key) and marks the batch restored.
- *
- * Recommended operational procedure:
- *   1. Verify integrity first: `await verifyArchiveBatch(id)`.
- *      Do NOT restore a batch whose hash does not match unless an operator
- *      has explicitly accepted the risk (record the decision).
- *   2. Pause archival workers so no new batch is created mid-restore.
- *   3. Run restoreArchiveBatch(id) inside a maintenance window. The restore
- *      is idempotent: re-running it is safe and will not duplicate rows.
- *   4. Re-run verifyArchiveBatch(id) and spot-check hot-table counts for the
- *      restored ledger range.
- *   5. Resume archival workers.
- * ---------------------------------------------------------------------------
- */
+import { createHash, randomUUID } from 'node:crypto';
+import { Prisma } from '../generated/prisma/index.js';
+import type { PrismaClient } from '../generated/prisma/index.js';
 
 export interface ArchiveConfig {
   retentionLedgers?: number;
   retentionDays?: number;
+  batchSize?: number;
 }
 
 export interface ArchiveBatchResult {
   batchId: string;
   archivedCount: number;
   integrityHash: string;
-  fromLedger: number | null;
-  toLedger: number | null;
+  fromLedger: number;
+  toLedger: number;
 }
 
 export interface VerifyResult {
@@ -58,8 +30,16 @@ export interface RestoreResult {
   alreadyRestored: boolean;
 }
 
+export interface RetentionRangeLockInput {
+  fromLedger: number;
+  toLedger: number;
+  scopeType: 'REPLAY' | 'DISPUTE' | 'EXPORT';
+  scopeId: string;
+  expiresAt?: Date;
+}
+
 export interface EventListQuery {
-  contractId?: string;
+  streamId?: bigint;
   fromLedger?: number;
   toLedger?: number;
   limit?: number;
@@ -69,173 +49,305 @@ export interface EventListQuery {
 
 export interface EventListRow {
   id: string;
-  contractId: string;
-  ledger: number;
+  streamId: bigint;
   eventType: string;
-  payload: unknown;
+  transactionHash: string;
+  ledgerSequence: number;
+  timestamp: bigint;
+  metadata: string | null;
   source: 'hot' | 'archive';
 }
 
-const DEFAULT_RETENTION_DAYS = 30;
-
-export function resolveArchiveConfig(
-  env: NodeJS.ProcessEnv = process.env,
-): ArchiveConfig {
-  const ledgersRaw = env.EVENT_ARCHIVE_RETENTION_LEDGERS;
-  const daysRaw = env.EVENT_ARCHIVE_RETENTION_DAYS;
-
-  const retentionLedgers =
-    ledgersRaw !== undefined && ledgersRaw !== ''
-      ? Number.parseInt(ledgersRaw, 10)
-      : undefined;
-  const retentionDays =
-    daysRaw !== undefined && daysRaw !== ''
-      ? Number.parseInt(daysRaw, 10)
-      : undefined;
-
-  if (retentionLedgers !== undefined && Number.isNaN(retentionLedgers)) {
-    throw new Error('EVENT_ARCHIVE_RETENTION_LEDGERS must be an integer');
-  }
-  if (retentionDays !== undefined && Number.isNaN(retentionDays)) {
-    throw new Error('EVENT_ARCHIVE_RETENTION_DAYS must be an integer');
-  }
-  if (retentionLedgers !== undefined && retentionLedgers < 0) {
-    throw new Error('EVENT_ARCHIVE_RETENTION_LEDGERS must be >= 0');
-  }
-  if (retentionDays !== undefined && retentionDays < 0) {
-    throw new Error('EVENT_ARCHIVE_RETENTION_DAYS must be >= 0');
-  }
-
-  return { retentionLedgers, retentionDays };
+interface StreamEventRow {
+  id: string;
+  streamId: bigint;
+  eventType: string;
+  amount: string | null;
+  transactionHash: string;
+  ledgerSequence: number;
+  timestamp: bigint;
+  metadata: string | null;
+  configId: string | null;
+  createdAt: Date;
 }
 
-/**
- * Deterministic serialization of an event for hashing.
- * Field order is fixed so the hash is stable across runs.
- */
-function serializeEventForHash(event: {
+interface ArchivedEventRow extends StreamEventRow {
+  archiveBatchId: string;
+  isReverted: boolean;
+}
+
+interface ArchiveBatchRow {
   id: string;
-  contractId: string;
-  ledger: number;
-  eventType: string;
-  payload: unknown;
-}): string {
+  manifestHash: string;
+  eventCount: number;
+  fromLedger: number;
+  toLedger: number;
+  restoredAt: Date | null;
+}
+
+export const EVENT_RETENTION_ADVISORY_LOCK_ID = 687329104;
+const DEFAULT_RETENTION_DAYS = 30;
+const DEFAULT_BATCH_SIZE = 5_000;
+const MAX_BATCH_SIZE = 20_000;
+
+export function resolveArchiveConfig(env: NodeJS.ProcessEnv = process.env): ArchiveConfig {
+  const ledgers = env.EVENT_ARCHIVE_RETENTION_LEDGERS;
+  const days = env.EVENT_ARCHIVE_RETENTION_DAYS;
+  const batchSize = env.EVENT_ARCHIVE_BATCH_SIZE;
+  const parsed = {
+    retentionLedgers: ledgers === undefined || ledgers === '' ? undefined : Number(ledgers),
+    retentionDays: days === undefined || days === '' ? undefined : Number(days),
+    batchSize: batchSize === undefined || batchSize === '' ? undefined : Number(batchSize),
+  };
+  for (const [name, value] of Object.entries(parsed)) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new Error(`${name} must be a non-negative integer`);
+    }
+  }
+  if (parsed.batchSize !== undefined && parsed.batchSize === 0) {
+    throw new Error('EVENT_ARCHIVE_BATCH_SIZE must be greater than zero');
+  }
+  return parsed;
+}
+
+function serializedEvent(event: StreamEventRow): string {
   return JSON.stringify({
     id: event.id,
-    contractId: event.contractId,
-    ledger: event.ledger,
+    streamId: event.streamId.toString(),
     eventType: event.eventType,
-    payload: event.payload ?? null,
+    amount: event.amount,
+    transactionHash: event.transactionHash,
+    ledgerSequence: event.ledgerSequence,
+    timestamp: event.timestamp.toString(),
+    metadata: event.metadata,
+    configId: event.configId,
+    createdAt: event.createdAt.toISOString(),
   });
 }
 
-/**
- * Compute the batch integrity hash: sha256 over the ordered, serialized events.
- * Events are sorted by (ledger, id) to guarantee determinism.
- */
-export function computeBatchHash(
-  events: Array<{
-    id: string;
-    contractId: string;
-    ledger: number;
-    eventType: string;
-    payload: unknown;
-  }>,
-): string {
-  const ordered = [...events].sort((a, b) => {
-    if (a.ledger !== b.ledger) return a.ledger - b.ledger;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
+export function computeArchiveManifestHash(events: StreamEventRow[]): string {
+  const ordered = [...events].sort(
+    (a, b) => a.ledgerSequence - b.ledgerSequence || a.id.localeCompare(b.id),
+  );
   const hash = createHash('sha256');
-  for (const event of ordered) {
-    hash.update(serializeEventForHash(event));
-    hash.update('\n');
-  }
+  for (const event of ordered) hash.update(`${serializedEvent(event)}\n`);
   return hash.digest('hex');
+}
+
+export async function restoreArchivedEventsForRollback(
+  tx: Prisma.TransactionClient,
+  safeLedger: number,
+): Promise<void> {
+  const affected = await tx.$queryRaw<Array<{ archiveBatchId: string }>>`
+    SELECT DISTINCT "archiveBatchId"
+    FROM "StreamEventArchive"
+    WHERE "ledgerSequence" > ${safeLedger} AND "isReverted" = false
+  `;
+
+  for (const { archiveBatchId } of affected) {
+    const batches = await tx.$queryRaw<ArchiveBatchRow[]>`
+      SELECT * FROM "ArchiveBatch" WHERE "id" = ${archiveBatchId} FOR UPDATE
+    `;
+    const batch = batches[0];
+    if (!batch) throw new Error(`ArchiveBatch ${archiveBatchId} not found`);
+    const events = await tx.$queryRaw<ArchivedEventRow[]>`
+      SELECT * FROM "StreamEventArchive"
+      WHERE "archiveBatchId" = ${archiveBatchId}
+      ORDER BY "ledgerSequence", "id"
+    `;
+    if (
+      events.length !== batch.eventCount ||
+      computeArchiveManifestHash(events) !== batch.manifestHash
+    ) {
+      throw new Error(`ArchiveBatch ${archiveBatchId} failed manifest verification`);
+    }
+
+    const activeEvents = events.filter((event) => !event.isReverted);
+    for (let offset = 0; offset < activeEvents.length; offset += 500) {
+      const values = activeEvents.slice(offset, offset + 500).map(
+        (event) => Prisma.sql`(
+          ${event.id}, ${event.streamId}, ${event.eventType}, ${event.amount},
+          ${event.transactionHash}, ${event.ledgerSequence}, ${event.timestamp},
+          ${event.metadata}, ${event.configId}, ${event.createdAt}
+        )`,
+      );
+      if (values.length === 0) continue;
+      await tx.$executeRaw(Prisma.sql`
+        INSERT INTO "StreamEvent"
+          ("id", "streamId", "eventType", "amount", "transactionHash",
+           "ledgerSequence", "timestamp", "metadata", "configId", "createdAt")
+        VALUES ${Prisma.join(values)}
+        ON CONFLICT ("id") DO NOTHING
+      `);
+    }
+    if (batch.restoredAt === null) {
+      await tx.$executeRaw`
+        UPDATE "ArchiveBatch" SET "restoredAt" = CURRENT_TIMESTAMP
+        WHERE "id" = ${archiveBatchId}
+      `;
+    }
+  }
+
+  await tx.$executeRaw`
+    UPDATE "StreamEventArchive"
+    SET "isReverted" = true
+    WHERE "ledgerSequence" > ${safeLedger} AND "isReverted" = false
+  `;
 }
 
 export class ArchiveService {
   constructor(private readonly prisma: PrismaClient) {}
 
-  /**
-   * Determine the retention boundary.
-   * Returns the highest ledger that is still considered "hot" (inclusive),
-   * or null when no boundary can be computed (nothing to archive).
-   */
+  private async getSafeRetentionLedger(): Promise<number | null> {
+    const rawDepth = process.env.INDEXER_FINALITY_DEPTH;
+    const finalityDepth = rawDepth === undefined || rawDepth === '' ? 1 : Number(rawDepth);
+    if (!Number.isSafeInteger(finalityDepth) || finalityDepth < 0) {
+      throw new Error('INDEXER_FINALITY_DEPTH must be a non-negative integer');
+    }
+    const rows = await this.prisma.$queryRaw<Array<{ safeLedger: number | null }>>`
+      SELECT (MAX("ledgerSequence") - ${finalityDepth})::integer AS "safeLedger"
+      FROM "LedgerCheckpoint"
+      WHERE "isReverted" = false
+    `;
+    const safeLedger = rows[0]?.safeLedger;
+    return safeLedger === null || safeLedger === undefined || safeLedger < 0
+      ? null
+      : safeLedger;
+  }
+
+  async protectRange(input: RetentionRangeLockInput): Promise<string> {
+    this.validateRange(input.fromLedger, input.toLedger);
+    if (!input.scopeId.trim()) throw new Error('scopeId is required');
+    const id = randomUUID();
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+      await tx.$executeRaw`
+        DELETE FROM "RetentionRangeLock"
+        WHERE "expiresAt" IS NOT NULL AND "expiresAt" <= CURRENT_TIMESTAMP
+      `;
+      await tx.$executeRaw`
+        INSERT INTO "RetentionRangeLock"
+          ("id", "fromLedger", "toLedger", "scopeType", "scopeId", "expiresAt")
+        VALUES (
+          ${id}, ${input.fromLedger}, ${input.toLedger}, ${input.scopeType},
+          ${input.scopeId}, ${input.expiresAt ?? null}
+        )
+      `;
+    });
+    return id;
+  }
+
+  async releaseRangeLock(id: string): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+      await tx.$executeRaw`DELETE FROM "RetentionRangeLock" WHERE "id" = ${id}`;
+    });
+  }
+
   async computeRetentionBoundary(
     config: ArchiveConfig = resolveArchiveConfig(),
   ): Promise<number | null> {
+    const safeLedger = await this.getSafeRetentionLedger();
+    if (safeLedger === null) return null;
+
     if (config.retentionLedgers !== undefined) {
-      const latest = await this.prisma.streamEvent.findFirst({
-        orderBy: { ledger: 'desc' },
-        select: { ledger: true },
-      });
-      if (!latest) return null;
-      const boundary = latest.ledger - config.retentionLedgers;
-      return boundary < 0 ? null : boundary;
+      const rows = await this.prisma.$queryRaw<Array<{ ledgerSequence: number }>>`
+        SELECT MAX("ledgerSequence")::integer AS "ledgerSequence"
+        FROM "LedgerCheckpoint" WHERE "isReverted" = false
+      `;
+      const latest = rows[0]?.ledgerSequence;
+      if (latest === null || latest === undefined) return null;
+      const boundary = latest - config.retentionLedgers;
+      return boundary < 0 ? null : Math.min(boundary, safeLedger);
     }
 
     const days = config.retentionDays ?? DEFAULT_RETENTION_DAYS;
-    const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const oldestHot = await this.prisma.streamEvent.findFirst({
-      where: { createdAt: { gte: cutoff } },
-      orderBy: { ledger: 'asc' },
-      select: { ledger: true },
-    });
-    if (!oldestHot) return null;
-    return oldestHot.ledger - 1;
+    const cutoff = new Date(Date.now() - days * 86_400_000);
+    const rows = await this.prisma.$queryRaw<Array<{ ledgerSequence: number }>>`
+      SELECT MAX("ledgerSequence")::integer AS "ledgerSequence"
+      FROM "StreamEvent" WHERE "createdAt" < ${cutoff}
+    `;
+    const ageBoundary = rows[0]?.ledgerSequence;
+    return ageBoundary === null || ageBoundary === undefined
+      ? null
+      : Math.min(ageBoundary, safeLedger);
   }
 
-  /**
-   * Archive all StreamEvents with ledger <= boundary into StreamEventArchive
-   * within a single transaction, recording an ArchiveBatch with integrity hash.
-   */
   async archiveOlderThan(
     boundary: number,
     config: ArchiveConfig = resolveArchiveConfig(),
   ): Promise<ArchiveBatchResult | null> {
-    return this.prisma.$transaction(async (tx) => {
-      const events = await tx.streamEvent.findMany({
-        where: { ledger: { lte: boundary } },
-        orderBy: [{ ledger: 'asc' }, { id: 'asc' }],
-      });
+    if (!Number.isSafeInteger(boundary) || boundary < 0) {
+      throw new Error('boundary must be a non-negative integer');
+    }
+    const safeLedger = await this.getSafeRetentionLedger();
+    if (safeLedger === null) return null;
+    const safeBoundary = Math.min(boundary, safeLedger);
+    const batchSize = config.batchSize ?? DEFAULT_BATCH_SIZE;
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > MAX_BATCH_SIZE) {
+      throw new Error(`batchSize must be between 1 and ${MAX_BATCH_SIZE}`);
+    }
 
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+      const events = await tx.$queryRaw<StreamEventRow[]>`
+        SELECT e.*
+        FROM "StreamEvent" e
+        WHERE e."ledgerSequence" <= ${safeBoundary}
+          AND NOT EXISTS (
+            SELECT 1 FROM "StreamEventArchive" a
+            WHERE a."id" = e."id"
+              AND a."ledgerSequence" = e."ledgerSequence"
+              AND a."isReverted" = false
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM "RetentionRangeLock" l
+            WHERE l."fromLedger" <= e."ledgerSequence"
+              AND l."toLedger" >= e."ledgerSequence"
+              AND (l."expiresAt" IS NULL OR l."expiresAt" > CURRENT_TIMESTAMP)
+          )
+        ORDER BY e."ledgerSequence", e."id"
+        LIMIT ${batchSize}
+        FOR UPDATE OF e SKIP LOCKED
+      `;
       if (events.length === 0) return null;
 
-      const integrityHash = computeBatchHash(events);
-      const fromLedger = events[0].ledger;
-      const toLedger = events[events.length - 1].ledger;
+      const integrityHash = computeArchiveManifestHash(events);
+      const batchId = randomUUID();
+      const fromLedger = events[0]!.ledgerSequence;
+      const toLedger = events[events.length - 1]!.ledgerSequence;
+      await tx.$executeRaw`
+        INSERT INTO "ArchiveBatch"
+          ("id", "manifestHash", "eventCount", "fromLedger", "toLedger")
+        VALUES (${batchId}, ${integrityHash}, ${events.length}, ${fromLedger}, ${toLedger})
+      `;
 
-      const batch = await tx.archiveBatch.create({
-        data: {
-          integrityHash,
-          eventCount: events.length,
-          fromLedger,
-          toLedger,
-          retentionLedgers: config.retentionLedgers ?? null,
-          retentionDays: config.retentionDays ?? null,
-          restored: false,
-        },
-      });
-
-      await tx.streamEventArchive.createMany({
-        data: events.map((e) => ({
-          id: e.id,
-          batchId: batch.id,
-          contractId: e.contractId,
-          ledger: e.ledger,
-          eventType: e.eventType,
-          payload: e.payload as Prisma.InputJsonValue,
-          createdAt: e.createdAt,
-        })),
-      });
-
-      await tx.streamEvent.deleteMany({
-        where: { id: { in: events.map((e) => e.id) } },
-      });
+      for (let offset = 0; offset < events.length; offset += 500) {
+        const values = events.slice(offset, offset + 500).map(
+          (event) => Prisma.sql`(
+            ${event.id}, ${batchId}, ${event.streamId}, ${event.eventType},
+            ${event.amount}, ${event.transactionHash}, ${event.ledgerSequence},
+            ${event.timestamp}, ${event.metadata}, ${event.configId}, ${event.createdAt}
+          )`,
+        );
+        await tx.$executeRaw(Prisma.sql`
+          INSERT INTO "StreamEventArchive"
+            ("id", "archiveBatchId", "streamId", "eventType", "amount",
+             "transactionHash", "ledgerSequence", "timestamp", "metadata",
+             "configId", "createdAt")
+          VALUES ${Prisma.join(values)}
+        `);
+      }
+      const eventKeys = events.map(
+        (event) => Prisma.sql`(${event.id}, ${event.ledgerSequence})`,
+      );
+      await tx.$executeRaw(Prisma.sql`
+        DELETE FROM "StreamEvent"
+        WHERE ("id", "ledgerSequence") IN (${Prisma.join(eventKeys)})
+      `);
 
       return {
-        batchId: batch.id,
+        batchId,
         archivedCount: events.length,
         integrityHash,
         fromLedger,
@@ -244,184 +356,152 @@ export class ArchiveService {
     });
   }
 
-  /**
-   * Convenience: compute boundary from config and archive in one call.
-   */
   async runArchival(
     config: ArchiveConfig = resolveArchiveConfig(),
   ): Promise<ArchiveBatchResult | null> {
     const boundary = await this.computeRetentionBoundary(config);
-    if (boundary === null) return null;
-    return this.archiveOlderThan(boundary, config);
+    return boundary === null ? null : this.archiveOlderThan(boundary, config);
   }
 
-  /**
-   * Recompute the integrity hash for a batch and report mismatches.
-   */
   async verifyArchiveBatch(id: string): Promise<VerifyResult> {
-    const batch = await this.prisma.archiveBatch.findUnique({
-      where: { id },
-    });
-    if (!batch) {
-      throw new Error(`ArchiveBatch ${id} not found`);
-    }
-
-    const archived = await this.prisma.streamEventArchive.findMany({
-      where: { batchId: id },
-      orderBy: [{ ledger: 'asc' }, { id: 'asc' }],
-    });
-
-    const actualHash = computeBatchHash(
-      archived.map((e) => ({
-        id: e.id,
-        contractId: e.contractId,
-        ledger: e.ledger,
-        eventType: e.eventType,
-        payload: e.payload,
-      })),
-    );
-
-    const mismatches: Array<{ eventId: string; reason: string }> = [];
-    if (archived.length !== batch.eventCount) {
+    const batches = await this.prisma.$queryRaw<ArchiveBatchRow[]>`
+      SELECT * FROM "ArchiveBatch" WHERE "id" = ${id}
+    `;
+    const batch = batches[0];
+    if (!batch) throw new Error(`ArchiveBatch ${id} not found`);
+    const events = await this.prisma.$queryRaw<ArchivedEventRow[]>`
+      SELECT * FROM "StreamEventArchive"
+      WHERE "archiveBatchId" = ${id}
+      ORDER BY "ledgerSequence", "id"
+    `;
+    const actualHash = computeArchiveManifestHash(events);
+    const mismatches: VerifyResult['mismatches'] = [];
+    if (events.length !== batch.eventCount) {
       mismatches.push({
         eventId: '*',
-        reason: `event count mismatch: expected ${batch.eventCount}, found ${archived.length}`,
+        reason: `event count mismatch: expected ${batch.eventCount}, found ${events.length}`,
       });
     }
-    if (actualHash !== batch.integrityHash) {
-      mismatches.push({
-        eventId: '*',
-        reason: 'integrity hash mismatch',
-      });
+    if (actualHash !== batch.manifestHash) {
+      mismatches.push({ eventId: '*', reason: 'manifest hash mismatch' });
     }
-
     return {
       batchId: id,
       ok: mismatches.length === 0,
-      expectedHash: batch.integrityHash,
+      expectedHash: batch.manifestHash,
       actualHash,
       mismatches,
     };
   }
 
-  /**
-   * Idempotently restore archived events into the hot table and mark the batch
-   * restored. Safe to call multiple times.
-   */
   async restoreArchiveBatch(id: string): Promise<RestoreResult> {
     return this.prisma.$transaction(async (tx) => {
-      const batch = await tx.archiveBatch.findUnique({ where: { id } });
-      if (!batch) {
-        throw new Error(`ArchiveBatch ${id} not found`);
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+      const batches = await tx.$queryRaw<ArchiveBatchRow[]>`
+        SELECT * FROM "ArchiveBatch" WHERE "id" = ${id} FOR UPDATE
+      `;
+      const batch = batches[0];
+      if (!batch) throw new Error(`ArchiveBatch ${id} not found`);
+      const events = await tx.$queryRaw<ArchivedEventRow[]>`
+        SELECT * FROM "StreamEventArchive"
+        WHERE "archiveBatchId" = ${id}
+        ORDER BY "ledgerSequence", "id"
+      `;
+      const actualHash = computeArchiveManifestHash(events);
+      if (events.length !== batch.eventCount || actualHash !== batch.manifestHash) {
+        throw new Error(`ArchiveBatch ${id} failed manifest verification`);
       }
-
-      const archived = await tx.streamEventArchive.findMany({
-        where: { batchId: id },
-        orderBy: [{ ledger: 'asc' }, { id: 'asc' }],
-      });
 
       let restoredCount = 0;
-      for (const event of archived) {
-        const existing = await tx.streamEvent.findUnique({
-          where: { id: event.id },
-          select: { id: true },
-        });
-        if (existing) continue;
-
-        await tx.streamEvent.create({
-          data: {
-            id: event.id,
-            contractId: event.contractId,
-            ledger: event.ledger,
-            eventType: event.eventType,
-            payload: event.payload as Prisma.InputJsonValue,
-            createdAt: event.createdAt,
-          },
-        });
-        restoredCount += 1;
+      const activeEvents = events.filter((event) => !event.isReverted);
+      for (let offset = 0; offset < activeEvents.length; offset += 500) {
+        const values = activeEvents.slice(offset, offset + 500).map(
+          (event) => Prisma.sql`(
+            ${event.id}, ${event.streamId}, ${event.eventType}, ${event.amount},
+            ${event.transactionHash}, ${event.ledgerSequence}, ${event.timestamp},
+            ${event.metadata}, ${event.configId}, ${event.createdAt}
+          )`,
+        );
+        restoredCount += await tx.$executeRaw(Prisma.sql`
+          INSERT INTO "StreamEvent"
+            ("id", "streamId", "eventType", "amount", "transactionHash",
+             "ledgerSequence", "timestamp", "metadata", "configId", "createdAt")
+          VALUES ${Prisma.join(values)}
+          ON CONFLICT ("id") DO NOTHING
+        `);
       }
-
-      if (!batch.restored) {
-        await tx.archiveBatch.update({
-          where: { id },
-          data: { restored: true, restoredAt: new Date() },
-        });
+      if (batch.restoredAt === null) {
+        await tx.$executeRaw`
+          UPDATE "ArchiveBatch" SET "restoredAt" = CURRENT_TIMESTAMP WHERE "id" = ${id}
+        `;
       }
-
-      return {
-        batchId: id,
-        restoredCount,
-        alreadyRestored: batch.restored,
-      };
+      return { batchId: id, restoredCount, alreadyRestored: batch.restoredAt !== null };
     });
   }
 
-  /**
-   * Archive-aware listing. Queries the hot table and (optionally) the archive
-   * table across the boundary, returning a merged, ordered result.
-   */
   async listEvents(query: EventListQuery): Promise<EventListRow[]> {
     const limit = query.limit ?? 100;
     const offset = query.offset ?? 0;
-
-    const where: Prisma.StreamEventWhereInput = {};
-    if (query.contractId) where.contractId = query.contractId;
-    if (query.fromLedger !== undefined || query.toLedger !== undefined) {
-      where.ledger = {};
-      if (query.fromLedger !== undefined) where.ledger.gte = query.fromLedger;
-      if (query.toLedger !== undefined) where.ledger.lte = query.toLedger;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+      throw new Error('limit must be an integer from 1 to 1000');
+    }
+    if (!Number.isInteger(offset) || offset < 0) throw new Error('offset must be non-negative');
+    if (query.fromLedger !== undefined && query.toLedger !== undefined) {
+      this.validateRange(query.fromLedger, query.toLedger);
     }
 
-    const hot = await this.prisma.streamEvent.findMany({
-      where,
-      orderBy: [{ ledger: 'asc' }, { id: 'asc' }],
+    const streamFilter =
+      query.streamId === undefined ? Prisma.empty : Prisma.sql`AND "streamId" = ${query.streamId}`;
+    const fromFilter =
+      query.fromLedger === undefined ? Prisma.empty : Prisma.sql`AND "ledgerSequence" >= ${query.fromLedger}`;
+    const toFilter =
+      query.toLedger === undefined ? Prisma.empty : Prisma.sql`AND "ledgerSequence" <= ${query.toLedger}`;
+    const take = limit + offset;
+    const hot = await this.prisma.$queryRaw<StreamEventRow[]>(Prisma.sql`
+      SELECT * FROM "StreamEvent"
+      WHERE TRUE ${streamFilter} ${fromFilter} ${toFilter}
+      ORDER BY "ledgerSequence", "id" LIMIT ${take}
+    `);
+    const archived = query.includeArchive
+      ? await this.prisma.$queryRaw<ArchivedEventRow[]>(Prisma.sql`
+          SELECT * FROM "StreamEventArchive"
+          WHERE "isReverted" = false ${streamFilter} ${fromFilter} ${toFilter}
+          ORDER BY "ledgerSequence", "id" LIMIT ${take}
+        `)
+      : [];
+    const merged = [
+      ...hot.map((event) => ({ ...event, source: 'hot' as const })),
+      ...archived.map((event) => ({ ...event, source: 'archive' as const })),
+    ].sort(
+      (a, b) => a.ledgerSequence - b.ledgerSequence || a.id.localeCompare(b.id),
+    );
+    const seen = new Set<string>();
+    const unique = merged.filter((event) => {
+      if (seen.has(event.id)) return false;
+      seen.add(event.id);
+      return true;
     });
-
-    const rows: EventListRow[] = hot.map((e) => ({
-      id: e.id,
-      contractId: e.contractId,
-      ledger: e.ledger,
-      eventType: e.eventType,
-      payload: e.payload,
-      source: 'hot' as const,
+    return unique.slice(offset, offset + limit).map((event) => ({
+      id: event.id,
+      streamId: event.streamId,
+      eventType: event.eventType,
+      transactionHash: event.transactionHash,
+      ledgerSequence: event.ledgerSequence,
+      timestamp: event.timestamp,
+      metadata: event.metadata,
+      source: event.source,
     }));
+  }
 
-    if (query.includeArchive) {
-      const archiveWhere: Prisma.StreamEventArchiveWhereInput = {};
-      if (query.contractId) archiveWhere.contractId = query.contractId;
-      if (query.fromLedger !== undefined || query.toLedger !== undefined) {
-        archiveWhere.ledger = {};
-        if (query.fromLedger !== undefined)
-          archiveWhere.ledger.gte = query.fromLedger;
-        if (query.toLedger !== undefined)
-          archiveWhere.ledger.lte = query.toLedger;
-      }
-
-      const archived = await this.prisma.streamEventArchive.findMany({
-        where: archiveWhere,
-        orderBy: [{ ledger: 'asc' }, { id: 'asc' }],
-      });
-
-      const hotIds = new Set(rows.map((r) => r.id));
-      for (const e of archived) {
-        if (hotIds.has(e.id)) continue;
-        rows.push({
-          id: e.id,
-          contractId: e.contractId,
-          ledger: e.ledger,
-          eventType: e.eventType,
-          payload: e.payload,
-          source: 'archive',
-        });
-      }
+  private validateRange(fromLedger: number, toLedger: number): void {
+    if (
+      !Number.isSafeInteger(fromLedger) ||
+      !Number.isSafeInteger(toLedger) ||
+      fromLedger < 0 ||
+      toLedger < fromLedger
+    ) {
+      throw new Error('ledger range must contain non-negative integers in ascending order');
     }
-
-    rows.sort((a, b) => {
-      if (a.ledger !== b.ledger) return a.ledger - b.ledger;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
-
-    return rows.slice(offset, offset + limit);
   }
 }
 

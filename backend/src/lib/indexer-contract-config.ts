@@ -1,4 +1,4 @@
-import { PrismaClient, Prisma } from '@prisma/client';
+import type { Prisma, PrismaClient } from '../generated/prisma/index.js';
 
 /**
  * Supported event schema versions for per-contract indexing configuration.
@@ -128,7 +128,7 @@ export async function loadEnabledConfigs(
   prisma: PrismaClient,
   logger: Pick<Console, 'warn'> = console,
 ): Promise<ContractIndexingConfig[]> {
-  const rows = await prisma.contractIndexingConfig.findMany({
+  const rows = await prisma.indexerContractConfig.findMany({
     where: { enabled: true },
     orderBy: [{ networkPassphrase: 'asc' }, { contractAddress: 'asc' }],
   });
@@ -173,7 +173,7 @@ export async function upsertConfig(
 ): Promise<ContractIndexingConfig> {
   validateContractConfig(config);
 
-  const row = await prisma.contractIndexingConfig.upsert({
+  const row = await prisma.indexerContractConfig.upsert({
     where: {
       contractAddress_networkPassphrase: {
         contractAddress: config.contractAddress,
@@ -227,7 +227,7 @@ export async function disableConfig(
     );
   }
 
-  await prisma.contractIndexingConfig.update({
+  await prisma.indexerContractConfig.update({
     where: {
       contractAddress_networkPassphrase: { contractAddress, networkPassphrase },
     },
@@ -261,13 +261,13 @@ export interface OperatorConfigStatus {
 export async function getOperatorStatus(
   prisma: PrismaClient,
 ): Promise<OperatorConfigStatus[]> {
-  const rows = await prisma.contractIndexingConfig.findMany({
+  const rows = await prisma.indexerContractConfig.findMany({
     orderBy: [{ networkPassphrase: 'asc' }, { contractAddress: 'asc' }],
   });
 
   return rows.map((row) => {
     const lastIndexedLedger =
-      typeof row.lastIndexedLedger === 'number' ? row.lastIndexedLedger : null;
+      typeof row.lastLedger === 'number' ? row.lastLedger : null;
     const latestLedger =
       typeof row.latestLedger === 'number' ? row.latestLedger : null;
     const lag =

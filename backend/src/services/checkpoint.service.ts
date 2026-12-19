@@ -8,6 +8,10 @@ import {
 import logger from '../logger.js';
 import type { Prisma } from '../generated/prisma/index.js';
 import { recordAuditEvent } from './audit.service.js';
+import {
+  EVENT_RETENTION_ADVISORY_LOCK_ID,
+  restoreArchivedEventsForRollback,
+} from './archive.service.js';
 import { sseService } from './sse.service.js';
 
 /**
@@ -261,6 +265,8 @@ export async function detectReorg(
  */
 export async function rollbackAboveLedger(safeLedger: number): Promise<RollbackResult> {
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+    await restoreArchivedEventsForRollback(tx, safeLedger);
     const affected = await tx.streamEvent.findMany({
       where: { ledgerSequence: { gt: safeLedger } },
       select: { streamId: true, ledgerSequence: true },

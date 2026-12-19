@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { rateLimit, type Options, type Store } from 'express-rate-limit';
 import type { Request, Response } from 'express';
+import { requestContext } from '../logger.js';
 
 /**
  * Minimal structural view of the authenticated principal attached by the auth
@@ -220,6 +222,33 @@ interface CostBucket {
   resetAt: number;
 }
 
+export interface QueryCostDiagnostic {
+  requestId: string;
+  route: string;
+  costClass: CostOperation;
+  cost: number;
+  statusCode: number;
+  occurredAt: string;
+}
+
+const QUERY_DIAGNOSTIC_CAPACITY = 1_000;
+const queryDiagnostics: QueryCostDiagnostic[] = [];
+
+function recordQueryCostDiagnostic(entry: QueryCostDiagnostic): void {
+  queryDiagnostics.push(entry);
+  if (queryDiagnostics.length > QUERY_DIAGNOSTIC_CAPACITY) {
+    queryDiagnostics.splice(0, queryDiagnostics.length - QUERY_DIAGNOSTIC_CAPACITY);
+  }
+}
+
+/** Return the newest bounded, value-free query-cost diagnostics for admin use. */
+export function getRecentQueryCostDiagnostics(limit = 100): QueryCostDiagnostic[] {
+  if (!Number.isInteger(limit) || limit < 1 || limit > QUERY_DIAGNOSTIC_CAPACITY) {
+    throw new Error(`limit must be an integer from 1 to ${QUERY_DIAGNOSTIC_CAPACITY}`);
+  }
+  return queryDiagnostics.slice(-limit).reverse().map((entry) => ({ ...entry }));
+}
+
 /**
  * In-memory cost buckets keyed by principal. Used when no Redis store is
  * supplied; mirrors express-rate-limit's in-memory fallback semantics.
@@ -236,6 +265,8 @@ function buildCostBudgetExceededResponse(
   limit: number,
   windowMs: number,
   retryAfter: number,
+  costClass: CostOperation,
+  requestId: string,
 ) {
   return (_req: Request, res: Response) => {
     res.setHeader('Retry-After', String(retryAfter));
@@ -243,6 +274,8 @@ function buildCostBudgetExceededResponse(
       error: {
         code: 'COST_BUDGET_EXCEEDED',
         message: 'Request cost budget exceeded, please try again later.',
+        costClass,
+        requestId,
         cost,
         limit,
         windowMs,
@@ -274,6 +307,21 @@ export function createCostBudgetMiddleware(
   const cost = options.cost ?? COST_UNITS[operation];
 
   return (req: Request, res: Response, next: (err?: unknown) => void) => {
+    const requestId = requestContext.getStore()?.requestId ?? randomUUID();
+    const routePath =
+      typeof req.route?.path === 'string' ? req.route.path : 'unmatched';
+    const route = `${req.method} ${req.baseUrl}${routePath}`;
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('X-Query-Cost-Class', operation);
+    const record = (statusCode = res.statusCode) =>
+      recordQueryCostDiagnostic({
+        requestId,
+        route,
+        costClass: operation,
+        cost,
+        statusCode,
+        occurredAt: new Date().toISOString(),
+      });
     const key = resolveRateLimitKey(req as AuthenticatedRequest);
     const now = Date.now();
     const existing = costBuckets.get(key);
@@ -282,7 +330,15 @@ export function createCostBudgetMiddleware(
 
     if (bucket.cost + cost > limit) {
       const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
-      buildCostBudgetExceededResponse(cost, limit, windowMs, retryAfter)(req, res);
+      record(429);
+      buildCostBudgetExceededResponse(
+        cost,
+        limit,
+        windowMs,
+        retryAfter,
+        operation,
+        requestId,
+      )(req, res);
       return;
     }
 
@@ -291,6 +347,7 @@ export function createCostBudgetMiddleware(
     res.setHeader('RateLimit-Limit', String(limit));
     res.setHeader('RateLimit-Remaining', String(Math.max(0, limit - bucket.cost)));
     res.setHeader('RateLimit-Reset', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+    res.once('finish', record);
     next();
   };
 }

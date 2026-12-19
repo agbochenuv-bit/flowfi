@@ -227,7 +227,10 @@ export async function listEventsForWallet(
 
   // Archive-aware path: query both tables with the same filter, merge, sort,
   // then apply offset/cursor semantics over the merged sequence.
-  const archiveWhere = where as unknown as Prisma.StreamEventArchiveWhereInput;
+  const archiveWhere: Prisma.StreamEventArchiveWhereInput = {
+    ...(where as Prisma.StreamEventArchiveWhereInput),
+    isReverted: false,
+  };
 
   const [hotRows, archivedRows, hotTotal, archivedTotal] = await Promise.all([
     prisma.streamEvent.findMany({

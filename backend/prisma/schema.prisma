@@ -5,6 +5,7 @@
 
 generator client {
   provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
 }
 
 datasource db {
@@ -12,23 +13,13 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model Stream {
+model User {
   id              String   @id @default(cuid())
-  sender          String
-  recipient       String
-  token           String
-  amount          String
-  startTime       DateTime
-  endTime         DateTime
-  status          StreamStatus @default(ACTIVE)
+  publicKey       String   @unique
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
-
-  // Relations
   sentStreams     Stream[] @relation("SentStreams")
   receivedStreams Stream[] @relation("ReceivedStreams")
-
-  @@index([publicKey])
 }
 
 // Stream model - mirrors on-chain stream state for fast querying
@@ -49,6 +40,8 @@ model Stream {
   pausedAt          BigInt?   // Unix timestamp when paused
   totalPausedDuration Int     @default(0) // Accumulated paused duration in seconds
   version           Int       @default(0) // Optimistic-concurrency guard for stale stream mutations
+  scheduleId        String?
+  scheduleIndex     Int?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
@@ -56,6 +49,7 @@ model Stream {
   senderUser        User      @relation("SentStreams", fields: [sender], references: [publicKey])
   recipientUser     User      @relation("ReceivedStreams", fields: [recipient], references: [publicKey])
   events            StreamEvent[]
+  archivedEvents    StreamEventArchive[]
   releasePolicy     StreamReleasePolicy?
 
   @@unique([scheduleId, scheduleIndex])
@@ -129,11 +123,14 @@ model VerifierResult {
 // advanced monotonically (never regressed) by the poll loop; replay/reset are the
 // only operations allowed to rewind it, and they do so under the same lock.
 model IndexerState {
-  id          String   @id @default("singleton")
-  lastLedger  Int      @default(0)
-  lastCursor  String?  // Paging token of the last processed event (for cursor-based pagination)
-  version     Int      @default(0) // Optimistic-concurrency guard; bumped on every write
-  updatedAt   DateTime @updatedAt
+  id              String   @id @default("singleton")
+  lastLedger      Int      @default(0)
+  lastCursor      String?
+  version         Int      @default(0)
+  leaseOwner      String?
+  leaseToken      Int      @default(0)
+  leaseExpiresAt  DateTime?
+  updatedAt       DateTime @updatedAt
 }
 
 // IndexerContractConfig model - per-contract indexing configuration (issue #247).
@@ -151,6 +148,7 @@ model IndexerContractConfig {
   startLedger        Int      @default(0) // Inclusive ledger to begin indexing from
   lastLedger         Int      @default(0) // Last ledger successfully processed
   lastCursor         String?  // Paging token of the last processed event for this deployment
+  latestLedger       Int?
   eventSchemaVersion Int      @default(1) // Version of the event schema this deployment emits
   enabled            Boolean  @default(true)
   createdAt          DateTime @default(now())
@@ -223,13 +221,137 @@ model StreamEvent {
   @@index([ledgerSequence])
 }
 
+model BackfillJob {
+  id             String        @id @default(cuid())
+  name           String?
+  fromLedger     Int
+  toLedger       Int
+  status         BackfillStatus @default(PENDING)
+  currentLedger  Int           @default(0)
+  eventsProcessed Int          @default(0)
+  eventsFailed   Int           @default(0)
+  errorMessage   String?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status])
+  @@index([fromLedger, toLedger])
+  @@index([createdAt])
+}
+
+model ArchiveBatch {
+  id           String   @id
+  manifestHash String
+  eventCount   Int
+  fromLedger   Int
+  toLedger     Int
+  archivedAt   DateTime @default(now())
+  restoredAt   DateTime?
+
+  @@index([fromLedger, toLedger])
+  @@index([archivedAt])
+}
+
+model StreamEventArchive {
+  id              String
+  archiveBatchId  String
+  streamId        BigInt
+  eventType       String
+  amount          String?
+  transactionHash String
+  ledgerSequence  Int
+  timestamp       BigInt
+  metadata        String?
+  configId        String?
+  isReverted      Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  stream          Stream   @relation(fields: [streamId], references: [streamId], onDelete: Restrict)
+
+  @@id([id, ledgerSequence])
+  @@index([archiveBatchId])
+  @@index([streamId, ledgerSequence])
+  @@index([ledgerSequence])
+  @@index([isReverted, ledgerSequence])
+  @@map("StreamEventArchive")
+}
+
+model RetentionRangeLock {
+  id         String   @id
+  fromLedger Int
+  toLedger   Int
+  scopeType  String
+  scopeId    String
+  expiresAt  DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([fromLedger, toLedger])
+  @@index([expiresAt])
+}
+
+model ExportJob {
+  id                    String   @id @default(uuid())
+  ownerPublicKey        String
+  status                String
+  format                String
+  options               Json
+  snapshotMaxCreatedAt  DateTime
+  snapshotMaxId         String
+  cursorCreatedAt       DateTime?
+  cursorId              String?
+  rowCount              Int      @default(0)
+  artifact              String?
+  error                 String?
+  expiresAt             DateTime
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([ownerPublicKey, createdAt])
+  @@index([status, expiresAt])
+}
+
+model StreamEventIdentity {
+  id              String @id
+  transactionHash String
+  eventType       String
+  ledgerSequence  Int
+
+  @@unique([transactionHash, eventType])
+}
+
+model AuditEvent {
+  id         String   @id
+  occurredAt DateTime @default(now())
+  actor      String
+  requestId  String?
+  action     String
+  targetType String
+  targetId   String
+  outcome    String
+  before     Json?
+  after      Json?
+  metadata   Json?
+
+  @@index([occurredAt])
+  @@index([targetType, targetId])
+  @@index([actor, occurredAt])
+}
+
 enum StreamStatus {
   ACTIVE
   COMPLETED
   CANCELLED
 }
 
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
+enum BackfillStatus {
+  PENDING
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
 
 // Organization model - groups wallet-linked members under a shared identity for
 // payroll and subscription workflows (issue #233). Personal wallet ownership and

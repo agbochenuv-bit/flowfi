@@ -14,8 +14,10 @@
  * - The export output format is unchanged by rate limiting.
  */
 import type { Response } from "express";
+import { randomUUID } from "node:crypto";
 import { prisma } from "../lib/prisma.js";
 import logger from "../logger.js";
+import { ArchiveService } from "./archive.service.js";
 
 export interface ExportOptions {
   format: "csv" | "json";
@@ -121,9 +123,9 @@ export interface ExportJobRecord {
   status: ExportJobStatus;
   format: "csv" | "json";
   options: ExportOptions;
-  snapshotMaxCreatedAt: bigint;
+  snapshotMaxCreatedAt: Date;
   snapshotMaxId: string;
-  cursorCreatedAt: bigint | null;
+  cursorCreatedAt: Date | null;
   cursorId: string | null;
   rowCount: number;
   artifact: string | null;
@@ -156,12 +158,30 @@ export interface ExportJobStore {
     status: ExportJobStatus;
     format: "csv" | "json";
     options: ExportOptions;
-    snapshotMaxCreatedAt: bigint;
+    snapshotMaxCreatedAt: Date;
     snapshotMaxId: string;
     expiresAt: Date;
   }): Promise<ExportJobRecord>;
   findById(id: string): Promise<ExportJobRecord | null>;
   update(id: string, data: Partial<ExportJobRecord>): Promise<ExportJobRecord>;
+}
+
+function normalizeExportDate(value: Date | null | undefined): Date | null | undefined {
+  if (value === undefined || value === null || value instanceof Date) return value;
+  const parsed = new Date(String(value));
+  if (Number.isNaN(parsed.getTime())) throw new Error("Stored export date is invalid");
+  return parsed;
+}
+
+function normalizeExportJob(job: ExportJobRecord): ExportJobRecord {
+  return {
+    ...job,
+    options: {
+      ...job.options,
+      startDate: normalizeExportDate(job.options.startDate),
+      endDate: normalizeExportDate(job.options.endDate),
+    },
+  };
 }
 
 let jobStore: ExportJobStore | null = null;
@@ -189,18 +209,18 @@ function requireJobStore(): ExportJobStore {
 export const prismaExportJobStore: ExportJobStore = {
   async create(data) {
     const created = await (prisma as any).exportJob.create({ data });
-    return created as ExportJobRecord;
+    return normalizeExportJob(created as ExportJobRecord);
   },
   async findById(id) {
     const found = await (prisma as any).exportJob.findUnique({ where: { id } });
-    return (found as ExportJobRecord | null) ?? null;
+    return found ? normalizeExportJob(found as ExportJobRecord) : null;
   },
   async update(id, data) {
     const updated = await (prisma as any).exportJob.update({
       where: { id },
       data,
     });
-    return updated as ExportJobRecord;
+    return normalizeExportJob(updated as ExportJobRecord);
   },
 };
 
@@ -210,8 +230,9 @@ export const prismaExportJobStore: ExportJobStore = {
  * mid-export are excluded and results are deterministic.
  */
 interface ExportSnapshot {
-  maxCreatedAt: bigint;
+  maxCreatedAt: Date;
   maxId: string;
+  maxLedgerSequence: number;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -261,14 +282,23 @@ function validateExportOptions(options: ExportOptions): void {
 async function captureSnapshot(): Promise<ExportSnapshot> {
   const latest = await prisma.streamEvent.findFirst({
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    select: { createdAt: true, id: true },
+    select: { createdAt: true, id: true, ledgerSequence: true },
   });
 
   if (!latest) {
-    return { maxCreatedAt: 0n, maxId: "" };
+    return { maxCreatedAt: new Date(0), maxId: "", maxLedgerSequence: 0 };
   }
 
-  return { maxCreatedAt: latest.createdAt, maxId: latest.id };
+  const maxLedger = await prisma.$queryRaw<Array<{ maxLedgerSequence: number | null }>>`
+    SELECT MAX("ledgerSequence")::integer AS "maxLedgerSequence"
+    FROM "StreamEvent"
+    WHERE ("createdAt", "id") <= (${latest.createdAt}, ${latest.id})
+  `;
+  return {
+    maxCreatedAt: latest.createdAt,
+    maxId: latest.id,
+    maxLedgerSequence: maxLedger[0]?.maxLedgerSequence ?? 0,
+  };
 }
 
 /**
@@ -555,12 +585,19 @@ export async function streamTransactionCSV(
   res.write(buildCSVHeaderComment());
   res.write(CSV_HEADERS + "\n");
 
+  let retentionLockId: string | null = null;
   try {
     const snapshot = await captureSnapshot();
+    retentionLockId = await new ArchiveService(prisma).protectRange({
+      fromLedger: 0,
+      toLedger: snapshot.maxLedgerSequence,
+      scopeType: "EXPORT",
+      scopeId: `stream:${randomUUID()}`,
+    });
     const eventWhere = buildEventWhere(options, snapshot);
     const BATCH_SIZE = resolveBatchSize();
 
-    let cursor: { createdAt: bigint; id: string } | undefined;
+    let cursor: { createdAt: Date; id: string } | undefined;
     let processedCount = 0;
 
     while (true) {
@@ -610,6 +647,14 @@ export async function streamTransactionCSV(
     if (!res.headersSent) {
       res.status(500).json({ error: "Export failed" });
     }
+  } finally {
+    if (retentionLockId) {
+      try {
+        await new ArchiveService(prisma).releaseRangeLock(retentionLockId);
+      } catch (error) {
+        logger.error("[Export] Failed to release CSV retention lock:", error);
+      }
+    }
   }
 }
 
@@ -642,12 +687,19 @@ export async function streamTransactionJSON(
     `{"schemaVersion":"${EXPORT_SCHEMA_VERSION}","timezone":"UTC","amountDecimals":${EXPORT_AMOUNT_DECIMALS},"networkId":"${resolveNetworkId()}","transactions":[`,
   );
 
+  let retentionLockId: string | null = null;
   try {
     const snapshot = await captureSnapshot();
+    retentionLockId = await new ArchiveService(prisma).protectRange({
+      fromLedger: 0,
+      toLedger: snapshot.maxLedgerSequence,
+      scopeType: "EXPORT",
+      scopeId: `stream:${randomUUID()}`,
+    });
     const eventWhere = buildEventWhere(options, snapshot);
     const BATCH_SIZE = resolveBatchSize();
 
-    let cursor: { createdAt: bigint; id: string } | undefined;
+    let cursor: { createdAt: Date; id: string } | undefined;
     let processedCount = 0;
     let isFirst = true;
 
@@ -707,6 +759,14 @@ export async function streamTransactionJSON(
     if (!res.headersSent) {
       res.status(500).json({ error: "Export failed" });
     }
+  } finally {
+    if (retentionLockId) {
+      try {
+        await new ArchiveService(prisma).releaseRangeLock(retentionLockId);
+      } catch (error) {
+        logger.error("[Export] Failed to release JSON retention lock:", error);
+      }
+    }
   }
 }
 
@@ -740,6 +800,22 @@ export async function createExportJob(
     snapshotMaxId: snapshot.maxId,
     expiresAt,
   });
+
+  try {
+    await new ArchiveService(prisma).protectRange({
+      fromLedger: 0,
+      toLedger: snapshot.maxLedgerSequence,
+      scopeType: "EXPORT",
+      scopeId: job.id,
+      expiresAt,
+    });
+  } catch (error) {
+    await store.update(job.id, {
+      status: "failed",
+      error: error instanceof Error ? error.message : "Retention lock failed",
+    });
+    throw error;
+  }
 
   logger.info(`[Export] Created export job ${job.id} for ${ownerPublicKey}`);
   return toJobView(job);
@@ -872,6 +948,7 @@ export async function processExportJob(jobId: string): Promise<ExportJobView> {
     const snapshot: ExportSnapshot = {
       maxCreatedAt: job.snapshotMaxCreatedAt,
       maxId: job.snapshotMaxId,
+      maxLedgerSequence: 0,
     };
     const where = buildWhereClause(job.ownerPublicKey, job.options);
     const eventWhere = buildEventWhere(job.options, snapshot);
