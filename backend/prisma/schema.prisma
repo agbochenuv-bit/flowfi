@@ -447,6 +447,7 @@ model Organization {
   network       String   // Stellar network the organization is scoped to (testnet/mainnet)
   ownerWalletAddress String
   description   String?
+  revision      Int      @default(1)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
