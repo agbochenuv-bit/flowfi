@@ -562,3 +562,45 @@ model IndexerCompletenessIncident {
   @@unique([eventId, eventType])
   @@index([resolvedAt, ledgerSequence])
 }
+
+model LedgerCheckpoint {
+  ledgerSequence Int      @id
+  ledgerHash     String
+  parentHash     String
+  processedAt    DateTime @default(now())
+  eventsCount    Int
+  stateRootHash  String?
+  isReverted     Boolean  @default(false)
+  providerId     String?
+  requestRangeStart Int?
+  requestRangeEnd   Int?
+  pageToken         String?
+  responseDigest    String?
+  observedLedgerTip Int?
+
+  @@index([processedAt])
+  @@index([providerId])
+}
+
+model JournalReconciliation {
+  id                           String   @id
+  network                      String
+  contractId                   String
+  checkpointLedgerSequence     Int
+  checkpointLedgerHash         String
+  status                       String
+  postedPrincipalBaseUnits     String
+  postedFeesBaseUnits          String
+  postedRefundsBaseUnits       String
+  ledgerPrincipalBaseUnits     String
+  ledgerFeesBaseUnits          String
+  ledgerRefundsBaseUnits       String
+  unexplainedVarianceBaseUnits String
+  varianceCount                Int
+  resultHash                   String
+  resultJson                   Json
+  createdAt                    DateTime @default(now())
+
+  @@index([network, contractId, checkpointLedgerSequence])
+  @@index([createdAt])
+}

@@ -48,3 +48,12 @@ Record the review date, participating roles, who signs off on recovery, and who 
 - [Rollback and deployment gates](../deployment/ROLLBACK_AND_GATES.md)
 - [Indexer operations and recovery](../../backend/docs/indexer-operations.md)
 - [Emergency contract controls](../contracts/EMERGENCY_CONTROLS.md)
+
+## Accounting Reconciliation (if applicable)
+- Network / contract:
+- Checkpoint ledger sequence / hash:
+- Reconciliation result hash:
+- Status (matched/variance_detected):
+- Variance types:
+- Unexplained variance (base units):
+- Operator action taken:
