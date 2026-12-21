@@ -16,7 +16,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
-    "next": "16.5.1",
+    "next": "16.5.3",
     "vitest": "^5.1.1"
   },
   "lint-staged": {
