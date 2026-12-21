@@ -2,6 +2,11 @@ import type { Response } from 'express';
 import { prisma } from '../../../lib/prisma.js';
 import logger from '../../../logger.js';
 import { claimableAmountService } from '../../../services/claimable.service.js';
+import {
+  addStreamAmountRepresentations,
+  createStreamAmountRepresentation,
+} from '../../../lib/amount-representation.js';
+import { getConfiguredStellarNetwork } from '../../../lib/stellar-network.js';
 import { withdraw as sorobanWithdraw } from '../../../services/sorobanService.js';
 import type { AuthenticatedRequest } from '../../../types/auth.types.js';
 import { parseStreamId } from '../../../lib/stream-id.js';
@@ -220,8 +225,18 @@ export const withdrawHandler = async (req: AuthenticatedRequest, res: Response) 
         streamId: parsedStreamId,
         txHash: result.txHash,
         amount: claimable.claimableAmount,
+        amountValue: createStreamAmountRepresentation(
+          claimable.claimableAmount,
+          getConfiguredStellarNetwork(),
+          stream.tokenAddress,
+        ),
         version: stream.version + 1,
-        stream: updatedStream,
+        stream: updatedStream
+          ? addStreamAmountRepresentations(
+              updatedStream,
+              getConfiguredStellarNetwork(),
+            )
+          : null,
       });
     } catch (sorobanError) {
       logger.error(`Soroban withdraw failed for stream ${parsedStreamId}:`, sorobanError);

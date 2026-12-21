@@ -19,8 +19,64 @@ import OpenApiConsole from '@site/src/components/OpenApiConsole';
   admin routes additionally require the admin role claim.
 - **Errors** — JSON `{ "success": false, "error": { "code", "message" } }`
   with meaningful HTTP status codes; validation failures are `400`.
-- **Amounts** — all amounts are integer **stroops** (`1 XLM = 10^7` stroops)
-  as strings or numbers; never floats.
+- **Amounts** — legacy amount fields remain integer strings in base units.
+  Stream reads also return a structured `amounts` representation containing the
+  exact raw string, network-scoped contract identity, and decimals only when
+  fresh verified metadata matches that exact asset. Unknown decimals are
+  `null`; clients must not infer them from a ticker or convert raw amounts
+  through floating point.
+
+### Structured stream amounts
+
+`GET /v1/streams`, `GET /v1/streams/{streamId}`, bounded batch reads, and
+claimable/event reads expose additive structured amount values when the
+stream's contract identity is available. Top-up and withdraw responses use
+`depositedAmountValue` and `amountValue` respectively. If the asset identity
+cannot be established, the structured field is omitted rather than guessed.
+For example:
+
+```json
+{
+  "depositedAmount": "10000000",
+  "amounts": {
+    "depositedAmount": {
+      "raw": "10000000",
+      "unit": "base",
+      "asset": {
+        "network": "testnet",
+        "contractAddress": "C..."
+      },
+      "decimals": 7,
+      "decimalsStatus": "verified",
+      "decimalsSource": "curated"
+    }
+  }
+}
+```
+
+`raw` is always the exact integer base-unit string. The same value may be zero
+or any signed integer in the contract's supported range; clients should retain
+it as a string or use an arbitrary-precision integer type. `asset` is identified
+by both `network` and `contractAddress`, never by symbol. When matching fresh
+verified metadata is unavailable, the response keeps the exact raw value and
+asset identity but reports `decimals: null`, `decimalsStatus: "unavailable"`,
+and `decimalsSource: null`. Do not apply a fallback decimal scale. For example,
+`raw: "10000000"` with verified `decimals: 7` represents one XLM; the same raw
+integer with no verified decimals remains an exact amount but must not be
+formatted as one XLM.
+
+#### Migration from legacy amount fields
+
+Fields such as `depositedAmount`, `withdrawnAmount`, `ratePerSecond`, event
+`amount`, and `claimableAmount` are retained in v1 for existing clients and are
+marked deprecated in OpenAPI. New clients should read the corresponding
+structured values (`amounts.*`, `amountValue`, or `claimableAmountValue`) and
+use their `raw` property for exact arithmetic. The legacy fields will remain
+available throughout v1; any removal requires a new API major version and the
+published deprecation notice with at least six months for migration.
+The structured values are derived at read time from existing raw amounts,
+network identity, and token metadata, so this change adds no persisted fields
+and requires no database backfill.
 
 ## Core endpoints
 
