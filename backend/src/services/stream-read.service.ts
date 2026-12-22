@@ -20,6 +20,10 @@ import {
   type DataSource,
 } from './freshness.service.js';
 import logger from '../logger.js';
+import {
+  addStreamAmountRepresentations,
+  createStreamAmountRepresentation,
+} from '../lib/amount-representation.js';
 
 /**
  * Bounded multi-stream read service (issue #229).
@@ -331,6 +335,24 @@ class ClaimableReadError extends Error {
   }
 }
 
+function addClaimableAmountRepresentation(
+  result: ClaimableAmountResult,
+  stream: Record<string, unknown>,
+  network: string,
+): ClaimableAmountResult & { claimableAmountValue?: ReturnType<typeof createStreamAmountRepresentation> } {
+  const contractAddress = stream['tokenAddress'];
+  return typeof contractAddress === 'string'
+    ? {
+        ...result,
+        claimableAmountValue: createStreamAmountRepresentation(
+          result.claimableAmount,
+          network,
+          contractAddress,
+        ),
+      }
+    : result;
+}
+
 async function calculateBatchClaimable(
   streamId: bigint,
   stream: Record<string, unknown>,
@@ -449,10 +471,13 @@ export async function executeBatchStreamRead(
           try {
             const chainStream = await getStreamFromChain(streamId);
             if (chainStream) {
-              const serialized = serializeRecord({
-                ...chainStream,
-                source: 'chain',
-              });
+              const serialized = addStreamAmountRepresentations(
+                serializeRecord({
+                  ...chainStream,
+                  source: 'chain',
+                }),
+                input.network,
+              );
               let claimable: ClaimableAmountResult | undefined;
               if (input.includeClaimable) {
                 try {
@@ -532,7 +557,15 @@ export async function executeBatchStreamRead(
                       }
                     : {}),
                 },
-                ...(claimable !== undefined ? { claimable } : {}),
+                ...(claimable !== undefined
+                  ? {
+                      claimable: addClaimableAmountRepresentation(
+                        claimable,
+                        serialized,
+                        input.network,
+                      ),
+                    }
+                  : {}),
               });
               continue;
             }
@@ -624,6 +657,8 @@ export async function executeBatchStreamRead(
         rpcFallbackCapped = true;
       }
     }
+
+    effectiveRow = addStreamAmountRepresentations(effectiveRow, input.network);
 
     const streamFieldStatus: AggregateFieldStatus =
       source === 'chain'
@@ -721,7 +756,15 @@ export async function executeBatchStreamRead(
             }
           : {}),
       },
-      ...(claimable !== undefined ? { claimable } : {}),
+      ...(claimable !== undefined
+        ? {
+            claimable: addClaimableAmountRepresentation(
+              claimable,
+              effectiveRow,
+              input.network,
+            ),
+          }
+        : {}),
     });
   }
 

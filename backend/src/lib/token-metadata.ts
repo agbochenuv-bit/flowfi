@@ -32,6 +32,15 @@ export type TokenMetadataSource =
   | 'env_override'
   | 'default'
   | 'unavailable';
+export type VerifiedTokenMetadataSource = Extract<
+  TokenMetadataSource,
+  'curated' | 'env_override'
+>;
+
+export interface TokenNetworkAddress {
+  network: string;
+  contractAddress: string;
+}
 
 export interface TokenMetadata {
   /** Ticker used across the API and UI, e.g. `USDC`. */
@@ -46,6 +55,14 @@ export interface TokenMetadata {
   type: 'native' | 'credit_alphanum4' | 'credit_alphanum12';
   /** Optional icon URL for the dashboard. */
   icon?: string;
+  /** Optional network binding for the primary contract address. */
+  network?: string;
+  /** Explicit contract addresses for networks where this asset is deployed. */
+  addresses?: TokenNetworkAddress[];
+  /** Optional curation/verification details retained from metadata sources. */
+  provenance?: string;
+  verificationStatus?: string;
+  blocked?: boolean;
   /** Short description shown in token pickers. */
   description?: string;
   /** True for assets curated by FlowFi. Retained for backwards compatibility. */
@@ -81,6 +98,12 @@ export interface TokenMetadataList {
 export const TOKEN_METADATA_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** Raw stored record; provenance fields are derived on read. */
+type TokenMetadataSeed = Omit<
+  TokenMetadata,
+  'source' | 'trustLevel' | 'fetchedAt' | 'stale' | 'staleReason'
+> &
+  Partial<Pick<TokenMetadata, 'source' | 'fetchedAt'>>;
+
 interface StoredTokenMetadata extends Omit<
   TokenMetadata,
   'trustLevel' | 'stale' | 'staleReason'
@@ -90,7 +113,7 @@ interface StoredTokenMetadata extends Omit<
 }
 
 /** Default verified assets. Contract addresses are env-overridable per network. */
-function defaultTokens(): TokenMetadata[] {
+function defaultTokens(): TokenMetadataSeed[] {
   return [
     {
       symbol: 'XLM',
@@ -184,7 +207,7 @@ function isMalformed(token: Partial<TokenMetadata>): boolean {
   return false;
 }
 
-function toStored(token: TokenMetadata, source: TokenMetadataSource): StoredTokenMetadata {
+function toStored(token: TokenMetadataSeed, source: TokenMetadataSource): StoredTokenMetadata {
   return {
     ...token,
     symbol: token.symbol.toUpperCase(),
@@ -326,7 +349,7 @@ export function upsertTokenMetadata(
   }
   const source: TokenMetadataSource = token.source ?? 'curated';
   const entry = toStored(
-    { ...token, symbol, source, fetchedAt: token.fetchedAt ?? nowIso() } as TokenMetadata,
+    { ...token, symbol, source, fetchedAt: token.fetchedAt ?? nowIso() },
     source,
   );
   verifiedTokens.set(entry.symbol, entry);
@@ -377,6 +400,38 @@ export function getTokenMetadataForNetwork(
   const scoped = token.addresses?.find((a) => a.network === network);
   if (!scoped) return token;
   return { ...token, contractAddress: scoped.contractAddress };
+}
+
+/**
+ * Return decimals only when a fresh, verified record matches the exact
+ * network and contract. Symbols and unscoped contract addresses are not
+ * sufficient to establish asset identity.
+ */
+export function getVerifiedTokenMetadataForAsset(
+  network: string,
+  contractAddress: string,
+): (TokenMetadata & { source: VerifiedTokenMetadataSource }) | undefined {
+  for (const stored of verifiedTokens.values()) {
+    const matchesAsset =
+      stored.addresses?.some(
+        (asset) =>
+          asset.network === network && asset.contractAddress === contractAddress,
+      ) ||
+      (stored.network === network && stored.contractAddress === contractAddress);
+
+    if (!matchesAsset) continue;
+
+    const metadata = decorate(stored);
+    if (
+      stored.verified &&
+      metadata.trustLevel === 'verified' &&
+      !metadata.stale &&
+      (stored.source === 'curated' || stored.source === 'env_override')
+    ) {
+      return { ...metadata, source: stored.source };
+    }
+  }
+  return undefined;
 }
 
 /** Remove a token. Also bumps the version so caches are invalidated. */

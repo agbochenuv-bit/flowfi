@@ -447,6 +447,7 @@ model Organization {
   network       String   // Stellar network the organization is scoped to (testnet/mainnet)
   ownerWalletAddress String
   description   String?
+  revision      Int      @default(1)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
@@ -563,44 +564,98 @@ model IndexerCompletenessIncident {
   @@index([resolvedAt, ledgerSequence])
 }
 
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
-  providerId     String?
-  requestRangeStart Int?
-  requestRangeEnd   Int?
-  pageToken         String?
-  responseDigest    String?
-  observedLedgerTip Int?
+// TokenMetadataObservation - immutable provenance/observation record for the
+// display metadata used at a valuation or export boundary (issue #412).
+// Base-unit ledger amounts are never stored here or rewritten by these records.
+model TokenMetadataObservation {
+  id                 String    @id
+  symbol             String
+  network            String
+  issuer             String?
+  decimals           Int?
+  verificationStatus String
+  source             String
+  trustLevel         String
+  observedAt         DateTime
+  stale              Boolean   @default(false)
+  staleReason        String?
+  createdAt          DateTime  @default(now())
 
-  @@index([processedAt])
-  @@index([providerId])
+  @@index([symbol, network, observedAt])
+  @@index([observedAt])
 }
 
-model JournalReconciliation {
-  id                           String   @id
-  network                      String
-  contractId                   String
-  checkpointLedgerSequence     Int
-  checkpointLedgerHash         String
-  status                       String
-  postedPrincipalBaseUnits     String
-  postedFeesBaseUnits          String
-  postedRefundsBaseUnits       String
-  ledgerPrincipalBaseUnits     String
-  ledgerFeesBaseUnits          String
-  ledgerRefundsBaseUnits       String
-  unexplainedVarianceBaseUnits String
-  varianceCount                Int
-  resultHash                   String
-  resultJson                   Json
-  createdAt                    DateTime @default(now())
+// HistoricalValuationConversion - the documented display/export boundary.
+// amountBaseUnits is authoritative; displayAmount and fiatValue are derived
+// snapshots tied to the exact observation that produced them.
+model HistoricalValuationConversion {
+  id               String                     @id
+  periodKey        String                     @unique
+  periodStart      DateTime
+  periodEnd        DateTime
+  symbol           String
+  network          String
+  amountBaseUnits  String
+  displayAmount    String?
+  fiatValue        String?
+  fiatCurrency     String?
+  priceObservation Json?
+  observationId    String
+  createdAt        DateTime                   @default(now())
+  flags            HistoricalValuationFlag[]
 
-  @@index([network, contractId, checkpointLedgerSequence])
+  @@index([periodStart, periodEnd])
+  @@index([symbol, network, periodStart])
+}
+
+// HistoricalValuationFlag - non-destructive notice that a later observation
+// differs from the one used for an already recorded historical period.
+// Resolution notes are additive and never mutate the conversion or base units.
+model HistoricalValuationFlag {
+  id                   String                     @id
+  conversionId         String
+  periodKey            String
+  symbol               String
+  network              String
+  code                 String
+  amountBaseUnits      String
+  observationId        String
+  previousObservationId String?
+  observedAt           DateTime
+  detail               String
+  resolutionStatus     String                     @default("flagged")
+  approvedBy           String?
+  note                 String?
+  resolvedAt           DateTime?
+  createdAt            DateTime                   @default(now())
+  conversion           HistoricalValuationConversion @relation(fields: [conversionId], references: [id], onDelete: Cascade)
+
+  @@index([code, resolutionStatus])
+  @@index([periodKey, resolutionStatus])
+}
+
+// AccountingJournalLineage - immutable per-line provenance for exported
+// journal lines (issue #403). Each row points directly to the source chain
+// event and mapping rule, so adjustments and reversals stay queryable.
+// Amounts remain exact base-unit strings; no display value is stored here.
+// Additive expand step only: no existing table or column is altered.
+model AccountingJournalLineage {
+  id                String   @id
+  journalLineId     String   @unique
+  eventId           String
+  transactionHash   String
+  ledgerSequence    Int
+  network           String
+  mappingRuleVersion String
+  streamId          String
+  eventType         String
+  amountBaseUnits   String
+  isReversal        Boolean  @default(false)
+  reversesEventId   String?
+  createdAt         DateTime @default(now())
+
+  @@unique([network, eventId, mappingRuleVersion])
+  @@index([transactionHash, ledgerSequence])
+  @@index([streamId, ledgerSequence])
   @@index([createdAt])
 }

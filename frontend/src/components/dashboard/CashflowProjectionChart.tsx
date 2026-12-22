@@ -187,7 +187,8 @@ export function CashflowProjectionChart({
                     Date {sortDescending ? "↓" : "↑"}
                   </button>
                 </th>
-                <th scope="col" className="px-3 py-2">Actual ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Realized ({unitLabel})</th>
+                <th scope="col" className="px-3 py-2">Currently accrued ({unitLabel})</th>
                 <th scope="col" className="px-3 py-2">Projected ({unitLabel})</th>
                 <th scope="col" className="px-3 py-2">Balance ({unitLabel})</th>
                 <th scope="col" className="px-3 py-2">Daily net ({unitLabel}/day)</th>
@@ -200,7 +201,8 @@ export function CashflowProjectionChart({
                   <th scope="row" className="whitespace-nowrap py-2 pr-4 font-medium">
                     {point.date.toLocaleDateString()}
                   </th>
-                  <td className="px-3 py-2 tabular-nums">{point.actual.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{point.realized.toFixed(7)}</td>
+                  <td className="px-3 py-2 tabular-nums">{point.accrued.toFixed(7)}</td>
                   <td className="px-3 py-2 tabular-nums">{point.projected.toFixed(7)}</td>
                   <td className="px-3 py-2 tabular-nums">{point.balance.toFixed(7)}</td>
                   <td className="px-3 py-2 tabular-nums">{point.dailyRate.toFixed(7)}</td>
@@ -222,7 +224,8 @@ export function CashflowProjectionChart({
             downloadCSV(
               sortedPoints.map((point) => ({
                 "Date (ISO)": point.date.toISOString(),
-                [`Actual (${unitLabel})`]: point.actual,
+                [`Realized (${unitLabel})`]: point.realized,
+                [`Currently accrued (${unitLabel})`]: point.accrued,
                 [`Projected (${unitLabel})`]: point.projected,
                 [`Balance (${unitLabel})`]: point.balance,
                 [`Daily net (${unitLabel}/day)`]: point.dailyRate,

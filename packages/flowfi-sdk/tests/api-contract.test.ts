@@ -31,6 +31,7 @@ type JsonSchema = {
   type?: string;
   format?: string;
   nullable?: boolean;
+  deprecated?: boolean;
   enum?: unknown[];
   items?: { $ref?: string };
   required?: string[];
@@ -104,6 +105,16 @@ describe('versioned REST API contract fixtures', () => {
 
   it('checks success, paginated, nullable, and forward-compatible event payloads', () => {
     expect(v1Fixtures.success.streamId).toBe(42);
+    expect(v1Fixtures.success.amounts?.depositedAmount).toMatchObject({
+      raw: '10000',
+      unit: 'base',
+      asset: {
+        network: 'testnet',
+        contractAddress: v1Fixtures.success.tokenAddress,
+      },
+      decimals: 7,
+      decimalsStatus: 'verified',
+    });
     expect(v1Fixtures.page).toMatchObject({
       total: 3,
       hasMore: true,
@@ -119,6 +130,32 @@ describe('versioned REST API contract fixtures', () => {
     // API enum strings are intentionally open: an older SDK must preserve
     // values introduced by a newer server rather than reject the payload.
     expect(v1Fixtures.unknownEnum.eventType).toBe('FUTURE_SETTLED');
+  });
+
+  it('publishes the structured amount schema with nullable verified decimals', () => {
+    const amountSchema = (apiSpec.components.schemas as Record<string, JsonSchema>)
+      .StreamAmountRepresentation;
+    expect(amountSchema).toBeDefined();
+    expect(amountSchema!.required).toEqual([
+      'raw',
+      'unit',
+      'asset',
+      'decimals',
+      'decimalsStatus',
+      'decimalsSource',
+    ]);
+    expect(amountSchema!.properties?.raw?.type).toBe('string');
+    expect(amountSchema!.properties?.asset?.properties?.network?.type).toBe('string');
+    expect(amountSchema!.properties?.asset?.properties?.contractAddress?.type).toBe('string');
+    expect(amountSchema!.properties?.decimals?.nullable).toBe(true);
+    expect(amountSchema!.properties?.decimalsStatus?.enum).toEqual([
+      'verified',
+      'unavailable',
+    ]);
+    expect(
+      (apiSpec.components.schemas as Record<string, JsonSchema>).Stream
+        ?.properties?.depositedAmount?.deprecated,
+    ).toBe(true);
   });
 
   it('accepts valid and unknown-code errors but rejects malformed envelopes', () => {

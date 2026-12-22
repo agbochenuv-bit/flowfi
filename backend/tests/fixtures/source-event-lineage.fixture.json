@@ -1,0 +1,67 @@
+{
+  "network": "stellar-testnet",
+  "mappingRuleVersion": "accounting-journal-v1",
+  "events": [
+    {
+      "eventId": "evt-100001-create",
+      "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "ledgerSequence": 100001,
+      "streamId": "stream-1",
+      "eventType": "CREATED",
+      "amountBaseUnits": "10000000"
+    },
+    {
+      "eventId": "evt-100002-topup",
+      "transactionHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "ledgerSequence": 100002,
+      "streamId": "stream-1",
+      "eventType": "TOPPED_UP",
+      "amountBaseUnits": "5000000"
+    },
+    {
+      "eventId": "evt-100003-withdraw",
+      "transactionHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+      "ledgerSequence": 100003,
+      "streamId": "stream-1",
+      "eventType": "WITHDRAWN",
+      "amountBaseUnits": "2500000"
+    },
+    {
+      "eventId": "evt-100004-reversal",
+      "transactionHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+      "ledgerSequence": 100004,
+      "streamId": "stream-1",
+      "eventType": "WITHDRAWAL_REVERSED",
+      "amountBaseUnits": "-2500000",
+      "isReversal": true,
+      "reversesEventId": "evt-100003-withdraw"
+    },
+    {
+      "eventId": "evt-200001-create",
+      "transactionHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ledgerSequence": 200001,
+      "streamId": "stream-2",
+      "eventType": "CREATED",
+      "amountBaseUnits": "7500000"
+    },
+    {
+      "eventId": "evt-200002-settle",
+      "transactionHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ledgerSequence": 200002,
+      "streamId": "stream-2",
+      "eventType": "SETTLED",
+      "amountBaseUnits": "7500000"
+    }
+  ],
+  "expectedLineIds": {
+    "evt-100001-create": "journal:accounting-journal-v1:27bae4713eea3111b18c8763b0d6e12a044bd883c8e2a2b3654c5d9407c01265",
+    "evt-100002-topup": "journal:accounting-journal-v1:f0a5b34e5ad18b668618870c95a67ea1f6b2e64f923366d1d1fc2245c4808522",
+    "evt-100003-withdraw": "journal:accounting-journal-v1:b7a0cedcce050ae7cf491fc3d76e90c63195ba3ee85f0247257b1837e28df61a",
+    "evt-100004-reversal": "journal:accounting-journal-v1:9108e1b02dd45f116b6deca209449de997a6d6aae88dde5f6faa0a23e90b4183",
+    "evt-200001-create": "journal:accounting-journal-v1:3a9a57ca0d8231b73997b9a1ae45ff2f8b36b8e96655de565333daa5b0be38e8",
+    "evt-200002-settle": "journal:accounting-journal-v1:14654f9b4b5cd1ecf0c4b1eb93b923384a67b85b0a242a2dd2af4c3780df976e"
+  },
+  "expectedReversalLink": {
+    "reversesEventId": "evt-100003-withdraw"
+  }
+}

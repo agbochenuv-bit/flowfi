@@ -24,6 +24,13 @@ export interface FeeEstimate {
   simulation?: string;
 }
 
+export interface TransactionIntentFact {
+  field: string;
+  requested: string;
+  envelope: string;
+  mismatch?: boolean;
+}
+
 interface StreamActionReviewModalProps {
   title: string;
   actionLabel: string;
@@ -43,6 +50,10 @@ interface StreamActionReviewModalProps {
   staleAfterMs?: number;
   /** Optional message shown when the fee estimate is unavailable. */
   unavailableMessage?: string;
+  /** Structured comparison between the requested action and signing envelope. */
+  intentFacts?: TransactionIntentFact[];
+  /** Raw XDR is exposed on demand for support diagnostics and contains no secrets. */
+  rawXdr?: string;
 }
 
 const formatPreviewValue = (value: string | number | null | undefined): string => {
@@ -113,12 +124,16 @@ export const StreamActionReviewModal: React.FC<StreamActionReviewModalProps> = (
   feeStatus,
   staleAfterMs = DEFAULT_STALE_AFTER_MS,
   unavailableMessage,
+  intentFacts,
+  rawXdr,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const dialogRef = useModalDialog({ onClose, isCloseDisabled: isSubmitting });
 
   const changePreview = preview ? buildStreamChangePreview(preview) : null;
-  const isBlocked = changePreview !== null && !changePreview.canConfirm;
+  const intentMismatch = intentFacts?.some((fact) => fact.mismatch) ?? false;
+  const isBlocked =
+    (changePreview !== null && !changePreview.canConfirm) || intentMismatch;
 
   const handleConfirm = async () => {
     setIsSubmitting(true);
@@ -166,6 +181,43 @@ export const StreamActionReviewModal: React.FC<StreamActionReviewModalProps> = (
         </dl>
 
         {changePreview && <StreamChangePreviewTable preview={changePreview} />}
+
+        {intentFacts && intentFacts.length > 0 && (
+          <div className="mt-5">
+            <table className="w-full table-fixed border-collapse overflow-hidden rounded-lg border border-glass-border text-sm">
+              <caption className="pb-2 text-left font-medium">Requested action vs. signing envelope</caption>
+              <thead>
+                <tr className="bg-white/5 text-left text-xs text-slate-400">
+                  <th scope="col" className="px-3 py-2">Field</th>
+                  <th scope="col" className="px-3 py-2">Requested</th>
+                  <th scope="col" className="px-3 py-2">Envelope</th>
+                </tr>
+              </thead>
+              <tbody>
+                {intentFacts.map((fact) => (
+                  <tr key={fact.field} className={fact.mismatch ? "bg-red-500/10 text-red-200" : "divide-y"}>
+                    <th scope="row" className="px-3 py-2 text-left font-normal">{fact.field}</th>
+                    <td className="break-all px-3 py-2 font-mono">{fact.requested}</td>
+                    <td className="break-all px-3 py-2 font-mono">{fact.envelope}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {intentMismatch && (
+              <p role="alert" className="mt-2 text-sm text-red-300">
+                One or more signing-envelope values do not match the requested action. Signing is blocked.
+              </p>
+            )}
+            {rawXdr && (
+              <details className="mt-3">
+                <summary className="cursor-pointer text-sm text-slate-400">Support diagnostics: raw XDR</summary>
+                <pre className="mt-2 max-h-48 overflow-auto break-all whitespace-pre-wrap rounded bg-black/30 p-3 text-xs">
+                  {rawXdr}
+                </pre>
+              </details>
+            )}
+          </div>
+        )}
 
         <p className="mt-4 rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-200">
           {consequence}

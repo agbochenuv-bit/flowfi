@@ -34,6 +34,10 @@ import { sendApiError } from "../types/api-error.js";
 import { sendApiError as sendNormalizedApiError } from "../lib/api-error.js";
 import { getConfiguredStellarNetwork } from "../lib/stellar-network.js";
 import {
+  addStreamAmountRepresentations,
+  createStreamAmountRepresentation,
+} from "../lib/amount-representation.js";
+import {
   normalizeStreamSearchQuery,
   StreamQueryValidationError,
 } from "../lib/stream-query.js";
@@ -269,7 +273,10 @@ export const createStream = async (req: Request, res: Response) => {
     );
 
     return res.status(201).json({
-      ...serializedStream,
+      ...addStreamAmountRepresentations(
+        serializedStream,
+        getConfiguredStellarNetwork(),
+      ),
       policyDecision: {
         decision: policyDecision.decision,
         reason: policyDecision.reason,
@@ -309,7 +316,12 @@ export const listStreams = async (req: Request, res: Response) => {
     attachFreshnessHeaders(res, freshness);
 
     return res.status(200).json({
-      data: result.streams,
+      data: result.streams.map((stream) =>
+        addStreamAmountRepresentations(
+          stream as Record<string, unknown>,
+          params.network,
+        ),
+      ),
       total: result.total,
       hasMore: result.hasMore,
       limit: params.limit,
@@ -449,7 +461,11 @@ export const getStream = async (req: Request, res: Response) => {
       }
       const freshness = await getChainFreshnessMetadata({ source: "chain" });
       attachFreshnessHeaders(res, freshness);
-      return res.status(200).json({ ...chainStream, source: "chain", freshness });
+      return res.status(200).json({
+        ...addStreamAmountRepresentations(chainStream, getConfiguredStellarNetwork()),
+        source: "chain",
+        freshness,
+      });
     }
 
     // If DB data is stale, attempt live RPC fallback
@@ -463,7 +479,14 @@ export const getStream = async (req: Request, res: Response) => {
         attachFreshnessHeaders(res, freshness);
         return res
           .status(200)
-          .json({ ...stream, ...chainStream, source: "chain", freshness });
+          .json({
+            ...addStreamAmountRepresentations(
+              { ...stream, ...chainStream },
+              getConfiguredStellarNetwork(),
+            ),
+            source: "chain",
+            freshness,
+          });
       }
     }
 
@@ -472,7 +495,10 @@ export const getStream = async (req: Request, res: Response) => {
       recordUpdatedAt: stream.updatedAt,
     });
     attachFreshnessHeaders(res, freshness);
-    return res.status(200).json({ ...stream, freshness });
+    return res.status(200).json({
+      ...addStreamAmountRepresentations(stream, getConfiguredStellarNetwork()),
+      freshness,
+    });
   } catch (error) {
     logger.error("Error fetching stream:", error);
     return sendApiError(res, 500, "INTERNAL_SERVER_ERROR", "A technical error occurred. Please try again later.");
@@ -541,7 +567,7 @@ export const getStreamEvents = async (req: Request, res: Response) => {
       whereClause.eventType = eventType;
     }
 
-    const [queriedEvents, total, freshness] = await Promise.all([
+    const [queriedEvents, total, freshness, stream] = await Promise.all([
       prisma.streamEvent.findMany({
         where: whereClause,
         // `timestamp` is not unique (events in the same block/ledger can
@@ -554,12 +580,27 @@ export const getStreamEvents = async (req: Request, res: Response) => {
       }),
       prisma.streamEvent.count({ where: whereClause }),
       getChainFreshnessMetadata({ source: "indexer" }),
+      prisma.stream.findUnique({
+        where: { streamId: parsedStreamId },
+        select: { tokenAddress: true },
+      }),
     ]);
 
     const hasMore = cursor
       ? queriedEvents.length > limit
       : offset + queriedEvents.length < total;
-    const events = queriedEvents.slice(0, limit);
+    const events = queriedEvents.slice(0, limit).map((event) =>
+      stream?.tokenAddress && typeof event.amount === "string"
+        ? {
+            ...event,
+            amountValue: createStreamAmountRepresentation(
+              event.amount,
+              getConfiguredStellarNetwork(),
+              stream.tokenAddress,
+            ),
+          }
+        : event,
+    );
     const lastEvent = events.at(-1);
 
     attachFreshnessHeaders(res, freshness);
@@ -628,6 +669,15 @@ export const getStreamClaimableAmount = async (req: Request, res: Response) => {
         return res.status(200).json({
           streamId: parsedStreamId,
           claimableAmount: chainClaimable,
+          ...(stream?.tokenAddress
+            ? {
+                claimableAmountValue: createStreamAmountRepresentation(
+                  chainClaimable,
+                  getConfiguredStellarNetwork(),
+                  stream.tokenAddress,
+                ),
+              }
+            : {}),
           actionable: BigInt(chainClaimable) > 0n,
           calculatedAt: Math.floor(Date.now() / 1000),
           calculationVersion: CLAIMABLE_CALCULATION_VERSION,
@@ -651,6 +701,11 @@ export const getStreamClaimableAmount = async (req: Request, res: Response) => {
         return res.status(200).json({
           streamId: parsedStreamId,
           claimableAmount: chainClaimable,
+          claimableAmountValue: createStreamAmountRepresentation(
+            chainClaimable,
+            getConfiguredStellarNetwork(),
+            stream.tokenAddress,
+          ),
           actionable: BigInt(chainClaimable) > 0n,
           calculatedAt: Math.floor(Date.now() / 1000),
           calculationVersion: CLAIMABLE_CALCULATION_VERSION,
@@ -671,7 +726,15 @@ export const getStreamClaimableAmount = async (req: Request, res: Response) => {
     });
     attachFreshnessHeaders(res, freshness);
 
-    return res.status(200).json({ ...result, freshness });
+    return res.status(200).json({
+      ...result,
+      claimableAmountValue: createStreamAmountRepresentation(
+        result.claimableAmount,
+        getConfiguredStellarNetwork(),
+        stream.tokenAddress,
+      ),
+      freshness,
+    });
   } catch (error) {
     logger.error("Error calculating stream claimable amount:", error);
     return sendApiError(res, 500, "INTERNAL_SERVER_ERROR", "A technical error occurred. Please try again later.");
@@ -948,7 +1011,16 @@ export const topUpStreamHandler = async (req: Request, res: Response) => {
     logger.info(`[topUp] stream=${streamId} amount=${amount} txHash=${txHash}`);
     return res
       .status(200)
-      .json({ streamId, txHash, depositedAmount: updatedStream!.depositedAmount });
+      .json({
+        streamId,
+        txHash,
+        depositedAmount: updatedStream!.depositedAmount,
+        depositedAmountValue: createStreamAmountRepresentation(
+          updatedStream!.depositedAmount,
+          getConfiguredStellarNetwork(),
+          stream.tokenAddress,
+        ),
+      });
   } catch (error: any) {
     logger.error(`[topUp] stream=${streamId} error:`, error);
     return sendApiError(res, 400, "TOP_UP_FAILED", "Failed to top up stream on chain");

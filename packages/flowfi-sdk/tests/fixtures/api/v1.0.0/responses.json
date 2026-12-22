@@ -10,6 +10,41 @@
     "tokenAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE",
     "ratePerSecond": "100",
     "depositedAmount": "10000",
+    "amounts": {
+      "depositedAmount": {
+        "raw": "10000",
+        "unit": "base",
+        "asset": {
+          "network": "testnet",
+          "contractAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE"
+        },
+        "decimals": 7,
+        "decimalsStatus": "verified",
+        "decimalsSource": "curated"
+      },
+      "withdrawnAmount": {
+        "raw": "2500",
+        "unit": "base",
+        "asset": {
+          "network": "testnet",
+          "contractAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE"
+        },
+        "decimals": 7,
+        "decimalsStatus": "verified",
+        "decimalsSource": "curated"
+      },
+      "ratePerSecond": {
+        "raw": "100",
+        "unit": "base",
+        "asset": {
+          "network": "testnet",
+          "contractAddress": "CBCD789EFG012HIJ345KLM678NOP901QRS234TUV567WXY890ZAB123CDE"
+        },
+        "decimals": 7,
+        "decimalsStatus": "verified",
+        "decimalsSource": "curated"
+      }
+    },
     "endTime": null,
     "isActive": true,
     "isPaused": false,
@@ -98,6 +133,11 @@
       "Stream": {
         "required": ["id", "streamId", "sender", "recipient", "tokenAddress", "ratePerSecond"],
         "properties": {
+          "amounts": ["object", null, [], {
+            "depositedAmount": [null, null],
+            "ratePerSecond": [null, null],
+            "withdrawnAmount": [null, null]
+          }],
           "createdAt": ["string", "date-time"],
           "depositedAmount": ["string", null],
           "endTime": ["integer", null, true],
@@ -131,6 +171,7 @@
         "required": ["id", "streamId", "eventType", "transactionHash", "ledgerSequence", "timestamp"],
         "properties": {
           "amount": ["string", null, true],
+          "amountValue": [null, null],
           "createdAt": ["string", "date-time"],
           "eventType": ["string", null, false, null, ["CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED", "FEE_COLLECTED"]],
           "id": ["string", "uuid"],
@@ -153,8 +194,15 @@
         "required": ["error"],
         "properties": {
           "error": ["object", null, ["code", "message", "requestId", "version"], {
-            "code": ["string", null, false, null, ["VALIDATION_ERROR", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "RATE_LIMITED", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE", "UPSTREAM_UNAVAILABLE", "INTERNAL_ERROR"]],
+            "code": ["string", null, false, null, ["VALIDATION_ERROR", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "RATE_LIMITED", "COST_BUDGET_EXCEEDED", "PAYLOAD_TOO_LARGE", "UNSUPPORTED_MEDIA_TYPE", "UPSTREAM_UNAVAILABLE", "INTERNAL_ERROR"]],
             "details": ["array", null],
+            "limit": ["object", null, true, [], {
+              "cost": ["integer", null],
+              "limit": ["integer", null],
+              "remaining": ["integer", null],
+              "retryAfterSeconds": ["integer", null],
+              "route": ["string", null]
+            }],
             "message": ["string", null],
             "requestId": ["string", null],
             "version": ["integer", null, false, null, [1]]
