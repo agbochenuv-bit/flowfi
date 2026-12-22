@@ -46,7 +46,8 @@ export type TransactionStatus =
   | "confirmed"
   | "timeout"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "reverted";
 
 export type TransactionAction =
   | "create"
@@ -77,6 +78,9 @@ interface TransactionTrackerProps {
   onTimeout?: () => void;
   streamId?: string;
   expectedChanges?: TransactionExpectedChanges;
+  canonicality?: "submitted" | "observed" | "finalized" | "reverted";
+  sourceCheckpoint?: string | number | null;
+  finalityExplanation?: string;
 }
 
 const STELLAR_EXPERT_BASE = process.env.NEXT_PUBLIC_STELLAR_EXPERT_URL ||
@@ -109,6 +113,9 @@ export default function TransactionTracker({
   onTimeout,
   streamId,
   expectedChanges,
+  canonicality,
+  sourceCheckpoint,
+  finalityExplanation,
 }: TransactionTrackerProps) {
   const { authToken } = useWallet();
   const [pollCount, setPollCount] = useState(0);
@@ -198,6 +205,26 @@ export default function TransactionTracker({
     };
   }, [status]);
 
+  const CanonicalityEvidence = canonicality || sourceCheckpoint || finalityExplanation ? (
+    <div
+      className="rounded-lg border border-white/10 bg-black/20 p-3 text-sm"
+      aria-label="Transaction canonicality and finality evidence"
+    >
+      <p className="font-medium">Canonicality evidence</p>
+      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+        <dt className="text-slate-400">State</dt>
+        <dd>{canonicality ?? "Not reported"}</dd>
+        <dt className="text-slate-400">Source checkpoint</dt>
+        <dd>{sourceCheckpoint ?? "Not reported"}</dd>
+      </dl>
+      {canonicality !== "finalized" && (
+        <p className="mt-2 text-xs text-slate-400" role="status">
+          {finalityExplanation ?? "This state is not final until the API reports finalized canonicality."}
+        </p>
+      )}
+    </div>
+  ) : null;
+
   // Render based on status
   switch (status) {
     case "idle":
@@ -281,6 +308,7 @@ export default function TransactionTracker({
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
+          {CanonicalityEvidence}
         </div>
       );
 
@@ -319,6 +347,7 @@ export default function TransactionTracker({
               Check transaction status
             </a>
           )}
+          {CanonicalityEvidence}
         </div>
       );
 
@@ -358,6 +387,21 @@ export default function TransactionTracker({
               View transaction
             </a>
           )}
+          {CanonicalityEvidence}
+        </div>
+      );
+
+    case "reverted":
+      return (
+        <div className="financial-view rounded-xl border border-red-500/20 bg-red-500/10 p-4 space-y-3">
+          <div className="flex items-center gap-3">
+            <XCircle className="h-5 w-5 text-red-400" />
+            <div>
+              <p role="status" className="font-medium text-red-400">Transaction reverted</p>
+              <p className="text-sm text-red-400/70">This ledger result was not retained canonically.</p>
+            </div>
+          </div>
+          {CanonicalityEvidence}
         </div>
       );
 

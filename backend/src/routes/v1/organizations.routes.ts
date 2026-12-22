@@ -41,6 +41,7 @@ import {
   exportOrgAuditLog,
   type OrgAuditEventType,
 } from '../../services/org-audit-log.service.js';
+import { prisma } from '../../lib/prisma.js';
 
 const router = Router();
 
@@ -103,6 +104,7 @@ router.get('/current', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'No organization workspace found for this wallet' });
       return;
     }
+    res.set('ETag', `"${workspace.revision}"`);
     res.json(workspace);
   } catch (error) {
     if (error instanceof Error && error.name === 'OrganizationNetworkError') {
@@ -232,6 +234,86 @@ router.post('/', async (req: Request, res: Response) => {
     res.status(500).json({ error: 'Failed to create organization' });
   }
 });
+
+function parseRevisionPrecondition(req: Request): number | null {
+  const ifMatch = req.get('If-Match');
+  const raw = ifMatch?.trim().replace(/^"(.*)"$/, '$1');
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  return Number(raw);
+}
+
+router.patch(
+  '/:organizationId',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationAction('organization:update'),
+  async (req: Request, res: Response) => {
+    const { organizationId } = req.params;
+    const network = requireRequestNetwork(req);
+    const revision = parseRevisionPrecondition(req);
+
+    if (revision === null) {
+      res.status(428).json({
+        error: 'PRECONDITION_REQUIRED',
+        message: 'If-Match must contain the organization revision.',
+      });
+      return;
+    }
+
+    const { name, description } = req.body as { name?: unknown; description?: unknown };
+    if (name !== undefined && (typeof name !== 'string' || name.trim() === '')) {
+      res.status(400).json({ error: 'name must be a non-empty string' });
+      return;
+    }
+    if (description !== undefined && typeof description !== 'string') {
+      res.status(400).json({ error: 'description must be a string' });
+      return;
+    }
+
+    const organization = await prisma.organization.findFirst({
+      where: { id: organizationId, network },
+      select: { id: true, revision: true },
+    });
+    if (!organization) {
+      res.status(404).json({ error: 'Organization not found on this network' });
+      return;
+    }
+    if (organization.revision !== revision) {
+      res.status(409).json({
+        error: 'REVISION_CONFLICT',
+        message: 'Organization settings changed since this request was prepared.',
+        currentRevision: organization.revision,
+      });
+      return;
+    }
+
+    const updatedCount = await prisma.organization.updateMany({
+      where: { id: organizationId, network, revision },
+      data: {
+        ...(name !== undefined ? { name: (name as string).trim() } : {}),
+        ...(description !== undefined ? { description: description as string } : {}),
+        revision: { increment: 1 },
+      },
+    });
+    if (updatedCount.count !== 1) {
+      const current = await prisma.organization.findFirst({
+        where: { id: organizationId, network },
+        select: { revision: true },
+      });
+      res.status(409).json({
+        error: 'REVISION_CONFLICT',
+        message: 'Organization settings changed since this request was prepared.',
+        currentRevision: current?.revision,
+      });
+      return;
+    }
+
+    const updated = await prisma.organization.findUniqueOrThrow({
+      where: { id: organizationId },
+    });
+    res.set('ETag', `"${updated.revision}"`);
+    res.json(updated);
+  },
+);
 
 /**
  * @openapi

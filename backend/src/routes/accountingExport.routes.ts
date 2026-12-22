@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, type Request, type Response } from 'express';
 
 /**
  * Accounting export routes.
@@ -9,6 +9,22 @@ import { Router, Request, Response } from 'express';
  */
 
 export type ExportLineStatus = 'pending' | 'accepted' | 'failed';
+
+/** Immutable source-event lineage attached directly to an export line (#403). */
+export interface JournalLineageFields {
+  eventId: string;
+  transactionHash: string;
+  ledgerSequence: number;
+  network: string;
+  mappingRuleVersion: string;
+}
+
+/** Explicit reversing-entry link; the original line is never rewritten. */
+export interface JournalLineReversalFields {
+  kind: 'reversing-entry';
+  reversesEventId: string;
+  reversesLineId: string;
+}
 
 export interface AccountingExportLine {
   /** Deterministic ID derived from source event + export schema version. */
@@ -24,6 +40,10 @@ export interface AccountingExportLine {
   finalizedAt?: string;
   /** Last failure reason, if any. */
   failureReason?: string;
+  /** Direct, queryable path to the source chain event (additive, #403). */
+  lineage?: JournalLineageFields;
+  /** Present only on explicit reversing entries (additive, #403). */
+  reversal?: JournalLineReversalFields;
 }
 
 export interface ReplayAttempt {
@@ -131,7 +151,7 @@ export function replayFailedLines(
     // Replay the unresolved line in place, preserving its deterministic ID.
     line.id = deterministicLineId(sourceEventId, schemaVersion);
     line.status = 'pending';
-    line.failureReason = undefined;
+    delete line.failureReason;
 
     attempts.push({
       attemptId: `${sourceEventId}:${schemaVersion}:${now}`,
@@ -150,13 +170,41 @@ export function replayFailedLines(
 const router = Router();
 
 /**
+ * GET /accounting-exports/:batchId/lines/:lineId/lineage
+ *
+ * Direct query path from a journal line to its original chain event and
+ * mapping rule. Lines without resolved lineage are not exported, so a missing
+ * lineage is reported as not found rather than inferred.
+ */
+router.get('/:batchId/lines/:lineId/lineage', (req: Request, res: Response) => {
+  const batchId = String(req.params.batchId ?? '');
+  const lineId = String(req.params.lineId ?? '');
+  const batch = batches.get(batchId);
+  if (!batch) {
+    return res.status(404).json({ error: 'batch not found' });
+  }
+
+  const line = batch.lines.find((candidate) => candidate.id === lineId);
+  if (!line || !line.lineage) {
+    return res.status(404).json({ error: 'lineage not found for line' });
+  }
+
+  return res.status(200).json({
+    batchId: batch.batchId,
+    lineId: line.id,
+    lineage: line.lineage,
+    ...(line.reversal ? { reversal: line.reversal } : {}),
+  });
+});
+
+/**
  * POST /accounting-exports/:batchId/replay
  * Body: { sourceEventIds: string[], schemaVersion: string, operatorCorrelationId: string }
  *
  * Selectively replays failed lines by immutable source event and schema version.
  */
 router.post('/:batchId/replay', (req: Request, res: Response) => {
-  const { batchId } = req.params;
+  const batchId = String(req.params.batchId ?? '');
   const { sourceEventIds, schemaVersion, operatorCorrelationId } = req.body ?? {};
 
   if (!Array.isArray(sourceEventIds) || sourceEventIds.length === 0) {
@@ -190,7 +238,7 @@ router.post('/:batchId/replay', (req: Request, res: Response) => {
  * verify the resulting batch after a selective replay.
  */
 router.get('/:batchId', (req: Request, res: Response) => {
-  const batch = batches.get(req.params.batchId);
+  const batch = batches.get(String(req.params.batchId ?? ''));
   if (!batch) {
     return res.status(404).json({ error: 'batch not found' });
   }

@@ -118,6 +118,7 @@ export async function getCurrentOrganizationWorkspace(input: {
 }): Promise<{
   id: string;
   name: string;
+  revision: number;
   members: Array<{ id: string; name: string; wallet: string; role: string }>;
   invitations: Array<{
     id: string;
@@ -134,7 +135,7 @@ export async function getCurrentOrganizationWorkspace(input: {
     orderBy: { joinedAt: 'asc' },
     select: {
       organization: {
-        select: { id: true, name: true },
+        select: { id: true, name: true, revision: true },
       },
     },
   });
@@ -164,6 +165,7 @@ export async function getCurrentOrganizationWorkspace(input: {
   return {
     id: organizationId,
     name: membership.organization.name,
+    revision: membership.organization.revision,
     members: members.map((member) => ({
       id: member.id,
       name: member.walletAddress,

@@ -16,7 +16,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
-    "next": "16.5.1",
+    "next": "16.5.3",
     "vitest": "^5.1.1"
   },
   "lint-staged": {
@@ -31,7 +31,7 @@
     "react-hot-toast": "^2.6.1"
   },
   "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "^4.70.2",
+    "@rollup/rollup-linux-x64-gnu": "^5.0.4",
     "@tailwindcss/oxide-darwin-arm64": "^4.3.5",
     "@tailwindcss/oxide-darwin-x64": "^4.3.5",
     "@tailwindcss/oxide-linux-x64-gnu": "^4.3.5",

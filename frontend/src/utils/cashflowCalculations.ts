@@ -13,12 +13,23 @@ export interface ProjectionStream {
   cliffDates?: number[];
 }
 
-export interface CashflowPoint { date: Date; actual: number; projected: number; balance: number; dailyRate: number; }
+export interface CashflowPoint {
+  date: Date;
+  realized: number;
+  accrued: number;
+  projected: number;
+  balance: number;
+  dailyRate: number;
+  /** Backwards-compatible alias for realized values. */
+  actual: number;
+}
 
 export function projectCashflow(streams: ProjectionStream[], horizonDays: number, now = new Date()): CashflowPoint[] {
   const start = new Date(now); start.setHours(0, 0, 0, 0);
   let balance = streams.filter((stream) => stream.direction === "outgoing").reduce((sum, stream) => sum + Math.max(0, stream.deposited - stream.withdrawn), 0);
-  let cumulative = streams.filter((stream) => stream.direction === "incoming").reduce((sum, stream) => sum + stream.withdrawn, 0);
+  const realized = streams.filter((stream) => stream.direction === "incoming").reduce((sum, stream) => sum + stream.withdrawn, 0);
+  let projected = realized;
+  let accrued = 0;
   return Array.from({ length: horizonDays + 1 }, (_, index) => {
     const date = new Date(start); date.setDate(start.getDate() + index);
     // The series starts at the beginning of today, so the first point has not
@@ -29,9 +40,18 @@ export function projectCashflow(streams: ProjectionStream[], horizonDays: number
       const amount = stream.ratePerSecond * 86400;
       return total + (stream.direction === "incoming" ? amount : -amount);
     }, 0);
-    cumulative += Math.max(0, day);
+    accrued += Math.max(0, day);
+    projected += Math.max(0, day);
     balance = Math.max(0, balance + Math.min(0, day));
-    return { date, actual: index === 0 ? cumulative : 0, projected: cumulative, balance, dailyRate: day };
+    return {
+      date,
+      realized: index === 0 ? realized : 0,
+      accrued,
+      projected,
+      balance,
+      dailyRate: day,
+      actual: index === 0 ? realized : 0,
+    };
   });
 }
 

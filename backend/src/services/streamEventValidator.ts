@@ -28,6 +28,20 @@ export interface StreamEvent {
   ledger?: number;
   /** Schema version of the event payload. */
   schemaVersion?: string;
+  /** Immutable source-event identity used for accounting lineage (issue #403). */
+  eventId?: string;
+  /** Transaction that produced this event; additive provenance (issue #403). */
+  transactionHash?: string;
+  /** Explicit ledger sequence provenance; falls back to `ledger`. */
+  ledgerSequence?: number;
+  /** Network the event was indexed from; additive provenance (issue #403). */
+  network?: string;
+  /** Rule version used when mapping this event to a journal line. */
+  mappingRuleVersion?: string;
+  /** Marks an event that voids a previously posted journal line. */
+  isReversal?: boolean;
+  /** Immutable event id of the journal line this event reverses. */
+  reversesEventId?: string;
 }
 
 /** Canonical lifecycle model: which event types are required and terminal. */
@@ -139,8 +153,8 @@ function validateStream(
 
   // Detect sequence number discontinuities.
   for (let i = 1; i < events.length; i++) {
-    const prev = events[i - 1];
-    const curr = events[i];
+    const prev = events[i - 1]!;
+    const curr = events[i]!;
     if (curr.sequence !== prev.sequence + 1) {
       const missing = curr.sequence - prev.sequence - 1;
       const isLate =
