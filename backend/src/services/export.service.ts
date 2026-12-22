@@ -16,8 +16,13 @@
 import type { Response } from "express";
 import { randomUUID } from "node:crypto";
 import { prisma } from "../lib/prisma.js";
+import { getTokenMetadataForNetwork, listVerifiedTokens } from "../lib/token-metadata.js";
 import logger from "../logger.js";
 import { ArchiveService } from "./archive.service.js";
+import {
+  historicalValuationLedger,
+  type TokenMetadataObservationInput,
+} from "./historical-valuation.service.js";
 
 export interface ExportOptions {
   format: "csv" | "json";
@@ -448,6 +453,65 @@ function calculateProtocolFee(amount: string, eventType: string): string {
   return "0";
 }
 
+function buildExportObservation(event: any, stream: any, network: string): TokenMetadataObservationInput {
+  const token = listVerifiedTokens().find((candidate) => {
+    if (candidate.contractAddress === stream.tokenAddress) return true;
+    const addresses = (candidate as any).addresses as
+      | Array<{ network: string; contractAddress: string }>
+      | undefined;
+    return addresses?.some((entry) => entry.network === network && entry.contractAddress === stream.tokenAddress) ?? false;
+  });
+  const eventTimestamp = formatTimestampUTC(event.timestamp ?? 0);
+
+  if (!token) {
+    return {
+      symbol: stream.tokenAddress,
+      network,
+      issuer: stream.tokenAddress,
+      decimals: null,
+      verificationStatus: "unknown",
+      source: "unavailable",
+      trustLevel: "unknown",
+      observedAt: eventTimestamp,
+      stale: true,
+      staleReason: "never_fetched",
+    };
+  }
+
+  return {
+    symbol: token.symbol,
+    network,
+    issuer: getTokenMetadataForNetwork(token.symbol, network)?.contractAddress ?? token.contractAddress,
+    decimals: token.decimals,
+    verificationStatus: token.verified ? "verified" : "unknown",
+    source: token.source,
+    trustLevel: token.trustLevel,
+    observedAt: token.fetchedAt,
+    stale: token.stale,
+    ...(token.staleReason ? { staleReason: token.staleReason } : {}),
+  };
+}
+
+function recordExportConversion(event: any, stream: any, network: string, amount: string): void {
+  try {
+    historicalValuationLedger.recordConversion({
+      period: {
+        start: formatTimestampUTC(event.timestamp ?? 0),
+        end: formatTimestampUTC(event.timestamp ?? 0),
+      },
+      token: {
+        symbol: stream.tokenAddress,
+        network,
+        amountBaseUnits: amount,
+        scopeId: stream.streamId.toString(),
+      },
+      observation: buildExportObservation(event, stream, network),
+    });
+  } catch (error) {
+    logger.warn("[Export] Could not record historical metadata provenance:", error);
+  }
+}
+
 /**
  * Convert database records to transaction export format
  */
@@ -463,6 +527,7 @@ function mapEventToTransaction(
   const grossAmount = event.amount || "0";
   const protocolFee = calculateProtocolFee(grossAmount, event.eventType);
   const netAmount = (BigInt(grossAmount) - BigInt(protocolFee)).toString();
+  recordExportConversion(event, stream, resolveNetworkId(), grossAmount);
 
   return {
     timestamp: formatTimestampUTC(event.timestamp),

@@ -1,0 +1,75 @@
+{
+  "period": {
+    "start": "2026-12-01T00:00:00.000Z",
+    "end": "2026-12-31T23:59:59.999Z"
+  },
+  "token": {
+    "symbol": "USDC",
+    "network": "testnet",
+    "amountBaseUnits": "1234567890"
+  },
+  "price": {
+    "currency": "USD",
+    "amountPerToken": "1.25",
+    "observedAt": "2026-12-01T00:00:00.000Z",
+    "source": "price-fixture"
+  },
+  "observations": {
+    "base": {
+      "symbol": "USDC",
+      "network": "testnet",
+      "issuer": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "decimals": 7,
+      "verificationStatus": "verified",
+      "source": "curated",
+      "trustLevel": "verified",
+      "observedAt": "2026-12-01T00:00:00.000Z"
+    },
+    "decimalsChanged": {
+      "symbol": "USDC",
+      "network": "testnet",
+      "issuer": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "decimals": 6,
+      "verificationStatus": "verified",
+      "source": "curated",
+      "trustLevel": "verified",
+      "observedAt": "2026-12-15T00:00:00.000Z"
+    },
+    "stale": {
+      "symbol": "USDC",
+      "network": "testnet",
+      "issuer": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "decimals": 7,
+      "verificationStatus": "verified",
+      "source": "curated",
+      "trustLevel": "verified",
+      "observedAt": "2026-12-16T00:00:00.000Z",
+      "stale": true,
+      "staleReason": "exceeded_ttl"
+    },
+    "missingDecimals": {
+      "symbol": "USDC",
+      "network": "testnet",
+      "issuer": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "verificationStatus": "verified",
+      "source": "curated",
+      "trustLevel": "verified",
+      "observedAt": "2026-12-17T00:00:00.000Z"
+    },
+    "verificationChanged": {
+      "symbol": "USDC",
+      "network": "testnet",
+      "issuer": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "decimals": 7,
+      "verificationStatus": "unverified",
+      "source": "curated",
+      "trustLevel": "verified",
+      "observedAt": "2026-12-18T00:00:00.000Z"
+    }
+  },
+  "expected": {
+    "displayAmount": "123.4567890",
+    "fiatValue": "154.320986250000000000",
+    "baseUnits": "1234567890"
+  }
+}
