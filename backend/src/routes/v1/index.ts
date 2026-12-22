@@ -11,6 +11,7 @@ import tokenRoutes from './token.routes.js';
 import organizationRoutes from './organizations.routes.js';
 import adminRoutes from './admin.routes.js';
 import exportRoutes from './export.routes.js';
+import accountingRoutes from './accounting.routes.js';
 
 const router = Router();
 
@@ -54,6 +55,9 @@ router.use('/tokens', tokenRoutes);
 // Ownership is enforced by the export router's auth middleware; do not
 // mount this before authentication is applied.
 router.use('/exports', exportRoutes);
+
+// Accounting — journal-vs-ledger reconciliation controls
+router.use('/accounting', accountingRoutes);
 
 // Admin — indexer management, backfill, dead-letter (requires admin JWT)
 router.use('/admin', adminRoutes);
