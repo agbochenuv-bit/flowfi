@@ -12,8 +12,13 @@ export interface ApiV1Stream {
   sender: string;
   recipient: string;
   tokenAddress: string;
-  ratePerSecond: string;
+  /** @deprecated Use amounts.depositedAmount for explicit asset units. */
   depositedAmount?: string;
+  /** @deprecated Use amounts.withdrawnAmount for explicit asset units. */
+  withdrawnAmount?: string;
+  /** @deprecated Use amounts.ratePerSecond for explicit asset units. */
+  ratePerSecond: string;
+  amounts?: ApiV1StreamAmounts;
   endTime?: number | null;
   isActive?: boolean;
   isPaused?: boolean;
@@ -21,9 +26,28 @@ export interface ApiV1Stream {
   pausedAt?: number | null;
   startTime?: number;
   totalPausedDuration?: number;
-  withdrawnAmount?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface ApiV1AmountRepresentation {
+  /** Exact integer in the asset's base units; never a decimal display value. */
+  raw: string;
+  unit: 'base';
+  asset: {
+    network: string;
+    contractAddress: string;
+  };
+  /** Null unless fresh metadata is verified for this exact network and contract. */
+  decimals: number | null;
+  decimalsStatus: 'verified' | 'unavailable';
+  decimalsSource: 'curated' | 'env_override' | null;
+}
+
+export interface ApiV1StreamAmounts {
+  depositedAmount?: ApiV1AmountRepresentation;
+  withdrawnAmount?: ApiV1AmountRepresentation;
+  ratePerSecond?: ApiV1AmountRepresentation;
 }
 
 export interface ApiV1StreamListResponse {
@@ -42,7 +66,9 @@ export interface ApiV1StreamEvent {
   transactionHash: string;
   ledgerSequence: number;
   timestamp: number;
+  /** @deprecated Use amountValue for explicit asset units. */
   amount?: string | null;
+  amountValue?: ApiV1AmountRepresentation;
   createdAt?: string;
   metadata?: string | null;
 }
