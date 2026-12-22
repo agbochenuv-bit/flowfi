@@ -31,7 +31,7 @@
     "react-hot-toast": "^2.6.1"
   },
   "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "^4.70.2",
+    "@rollup/rollup-linux-x64-gnu": "^5.0.4",
     "@tailwindcss/oxide-darwin-arm64": "^4.3.5",
     "@tailwindcss/oxide-darwin-x64": "^4.3.5",
     "@tailwindcss/oxide-linux-x64-gnu": "^4.3.5",
