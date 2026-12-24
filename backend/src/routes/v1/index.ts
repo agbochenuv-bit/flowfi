@@ -11,7 +11,10 @@ import tokenRoutes from './token.routes.js';
 import organizationRoutes from './organizations.routes.js';
 import adminRoutes from './admin.routes.js';
 import exportRoutes from './export.routes.js';
+import exportAcknowledgementRoutes from './export-acknowledgement.routes.js';
 import accountingRoutes from './accounting.routes.js';
+import payrollReconciliationRoutes from './payroll-reconciliation.routes.js';
+import financeRoutes from './finance.routes.js';
 
 const router = Router();
 
@@ -55,9 +58,16 @@ router.use('/tokens', tokenRoutes);
 // Ownership is enforced by the export router's auth middleware; do not
 // mount this before authentication is applied.
 router.use('/exports', exportRoutes);
+router.use('/exports', exportAcknowledgementRoutes);
 
 // Accounting — journal-vs-ledger reconciliation controls
 router.use('/accounting', accountingRoutes);
+
+// Payroll — settlement reconciliation reports
+router.use('/payroll', payrollReconciliationRoutes);
+
+// Finance — realized cash-flow statements & treasury liability aging
+router.use('/finance', financeRoutes);
 
 // Admin — indexer management, backfill, dead-letter (requires admin JWT)
 router.use('/admin', adminRoutes);
